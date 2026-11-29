@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Connecting orchestration links -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,30 L54,44 M35,66 L45,59 M73,66 L63,59 M35,66 L54,77 L73,66"
+        android:strokeWidth="3.2"
+        android:strokeColor="#38BDF8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- Central hexagon coordinator core -->
+    <path
+        android:fillColor="#F8FAFC"
+        android:pathData="M54,41 L64,47 L64,59 L54,65 L44,59 L44,47 Z" />
+    <path
+        android:fillColor="#0EA5E9"
+        android:pathData="M54,46 L59.5,49.2 L59.5,56.8 L54,60 L48.5,56.8 L48.5,49.2 Z" />
+    <!-- Top agent node -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M54,23 A6.5,6.5 0 1,1 53.99,23 Z" />
+    <!-- Bottom-left worker node -->
+    <path
+        android:fillColor="#60A5FA"
+        android:pathData="M32,62 A6,6 0 1,1 31.99,62 Z" />
+    <!-- Bottom-right worker node -->
+    <path
+        android:fillColor="#34D399"
+        android:pathData="M76,62 A6,6 0 1,1 75.99,62 Z" />
+    <!-- Bottom synthesis node -->
+    <path
+        android:fillColor="#E2E8F0"
+        android:pathData="M54,73 A4.5,4.5 0 1,1 53.99,73 Z" />
+</vector>

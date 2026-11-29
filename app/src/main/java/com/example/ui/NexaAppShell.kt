@@ -1,0 +1,462 @@
+package com.example.ui
+
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Dashboard
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Groups
+import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.outlined.Dashboard
+import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.Groups
+import androidx.compose.material.icons.outlined.NotificationsActive
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ui.components.ActiveDeviceAccessBanner
+import com.example.ui.components.GlassNavDestination
+import com.example.ui.components.InteractiveLiquidGlassDock
+import com.example.ui.components.ObsidianAtmosphereBackground
+import com.example.ui.screens.ActivityScreen
+import com.example.ui.screens.HomeDashboardScreen
+import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.TeamsScreen
+import com.example.ui.screens.WorkspaceDetailScreen
+import com.example.ui.screens.WorkspacesScreen
+import com.example.ui.theme.LocalNexaColors
+import com.example.ui.theme.LocalNexaUiConfig
+import com.example.ui.theme.NexaAgentHubTheme
+import com.example.ui.theme.NexaIconSize
+import com.example.ui.theme.NexaSpacing
+import com.example.ui.theme.NexaTouchTarget
+
+enum class NexaDestination(
+    val route: String,
+    val label: String,
+    val selectedIcon: ImageVector,
+    val unselectedIcon: ImageVector
+) {
+    HOME("home", "Home", Icons.Filled.Dashboard, Icons.Outlined.Dashboard),
+    WORKSPACES("workspaces", "Projects", Icons.Filled.FolderOpen, Icons.Outlined.FolderOpen),
+    TEAMS("teams", "Teams", Icons.Filled.Groups, Icons.Outlined.Groups),
+    ACTIVITY("activity", "Activity", Icons.Filled.NotificationsActive, Icons.Outlined.NotificationsActive),
+    SETTINGS("settings", "Access", Icons.Filled.Tune, Icons.Outlined.Tune)
+}
+
+@Composable
+fun NexaAppRoot(viewModel: NexaViewModel) {
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val workspaces by viewModel.workspaces.collectAsStateWithLifecycle()
+    val runtimes by viewModel.runtimes.collectAsStateWithLifecycle()
+    val teams by viewModel.teams.collectAsStateWithLifecycle()
+    val allAgents by viewModel.allAgents.collectAsStateWithLifecycle()
+    val allTasks by viewModel.allTasks.collectAsStateWithLifecycle()
+    val pendingApprovals by viewModel.pendingApprovals.collectAsStateWithLifecycle()
+    val allApprovals by viewModel.allApprovals.collectAsStateWithLifecycle()
+    val recentEvents by viewModel.recentEvents.collectAsStateWithLifecycle()
+    val skills by viewModel.skills.collectAsStateWithLifecycle()
+    val promptInstructions by viewModel.promptInstructions.collectAsStateWithLifecycle()
+    val externalTools by viewModel.externalTools.collectAsStateWithLifecycle()
+    val runState by viewModel.orchestrationRunState.collectAsStateWithLifecycle()
+    val termuxStatus by viewModel.termuxStatus.collectAsStateWithLifecycle()
+    val bridgeHealth by viewModel.bridgeHealth.collectAsStateWithLifecycle()
+    val elevatedStatus by viewModel.elevatedStatus.collectAsStateWithLifecycle()
+    val permissionSnapshot by viewModel.permissionSnapshot.collectAsStateWithLifecycle()
+    val accessibilityState by viewModel.accessibilityState.collectAsStateWithLifecycle()
+    val captureState by viewModel.screenCaptureState.collectAsStateWithLifecycle()
+    val feasibilityMatrix by viewModel.feasibilityMatrix.collectAsStateWithLifecycle()
+    val workspaceFiles by viewModel.workspaceFiles.collectAsStateWithLifecycle()
+    val fileEditorState by viewModel.fileEditorState.collectAsStateWithLifecycle()
+    val consoleHistory by viewModel.consoleHistory.collectAsStateWithLifecycle()
+    val bridgeTokenPreview by viewModel.bridgeTokenPreview.collectAsStateWithLifecycle()
+    val stopAllReport by viewModel.lastStopAllReport.collectAsStateWithLifecycle()
+    val toastBanner by viewModel.toastBanner.collectAsStateWithLifecycle()
+
+    var currentDestination by remember { mutableStateOf(NexaDestination.HOME) }
+    var openWorkspaceId by remember { mutableStateOf<String?>(null) }
+    var showStopAllConfirm by remember { mutableStateOf(false) }
+
+    val snackbarHostState = remember { SnackbarHostState() }
+    LaunchedEffect(toastBanner) {
+        toastBanner?.let { msg ->
+            snackbarHostState.showSnackbar(msg)
+            viewModel.clearBanner()
+        }
+    }
+
+    NexaAgentHubTheme(
+        themeMode = settings.themeMode,
+        accentTheme = settings.accentTheme,
+        liquidGlassEnabled = settings.liquidGlassEnabled,
+        reducedMotion = settings.reducedMotion
+    ) {
+        val uiConfig = LocalNexaUiConfig.current
+        val nexaColors = LocalNexaColors.current
+
+        val dockDestinations = remember(pendingApprovals.size) {
+            NexaDestination.entries.map { dest ->
+                GlassNavDestination(
+                    id = dest.route,
+                    label = dest.label,
+                    selectedIcon = dest.selectedIcon,
+                    unselectedIcon = dest.unselectedIcon,
+                    badgeCount = if (dest == NexaDestination.ACTIVITY) pendingApprovals.size else 0
+                )
+            }
+        }
+
+        BoxWithConstraints(
+            modifier = Modifier.fillMaxSize()
+        ) {
+            ObsidianAtmosphereBackground()
+            val isExpandedWidth = maxWidth >= 700.dp
+
+            Row(modifier = Modifier.fillMaxSize()) {
+                if (isExpandedWidth) {
+                    NavigationRail(
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .statusBarsPadding()
+                            .navigationBarsPadding()
+                    ) {
+                        Spacer(Modifier.height(NexaSpacing.sm))
+                        NexaDestination.entries.forEach { dest ->
+                            val selected = currentDestination == dest && openWorkspaceId == null
+                            NavigationRailItem(
+                                selected = selected,
+                                onClick = {
+                                    openWorkspaceId = null
+                                    currentDestination = dest
+                                },
+                                icon = {
+                                    val icon = if (selected) dest.selectedIcon else dest.unselectedIcon
+                                    val badge = if (dest == NexaDestination.ACTIVITY) pendingApprovals.size else 0
+                                    if (badge > 0) {
+                                        BadgedBox(badge = { Badge { Text(badge.toString()) } }) {
+                                            Icon(icon, contentDescription = dest.label, modifier = Modifier.size(NexaIconSize.md))
+                                        }
+                                    } else {
+                                        Icon(icon, contentDescription = dest.label, modifier = Modifier.size(NexaIconSize.md))
+                                    }
+                                },
+                                label = { Text(dest.label, maxLines = 1) },
+                                modifier = Modifier.testTag("nav_${dest.route}")
+                            )
+                        }
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                    contentAlignment = Alignment.TopCenter
+                ) {
+                    val activeWorkspace = openWorkspaceId?.let { id -> workspaces.firstOrNull { it.id == id } }
+                    val bottomDockPadding = if (isExpandedWidth || activeWorkspace != null) 20.dp else 108.dp
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .widthIn(max = 880.dp)
+                            .statusBarsPadding()
+                    ) {
+                        ActiveDeviceAccessBanner(
+                            accessMode = settings.deviceAccessMode,
+                            captureActive = captureState.sessionActive,
+                            accessibilityActive = accessibilityState.serviceConnected && !accessibilityState.paused,
+                            orchestrationRunning = runState.isRunning,
+                            pendingApprovalCount = pendingApprovals.size,
+                            onStopAllClick = { showStopAllConfirm = true },
+                            onOpenApprovals = {
+                                openWorkspaceId = null
+                                currentDestination = NexaDestination.ACTIVITY
+                            },
+                            modifier = Modifier.padding(horizontal = NexaSpacing.md, vertical = NexaSpacing.xs)
+                        )
+
+                        Box(modifier = Modifier.weight(1f)) {
+                            if (activeWorkspace != null) {
+                                val wsMessages by viewModel.observeWorkspaceMessages(activeWorkspace.id)
+                                    .collectAsStateWithLifecycle(initialValue = emptyList())
+                                val wsTasks by viewModel.observeWorkspaceTasks(activeWorkspace.id)
+                                    .collectAsStateWithLifecycle(initialValue = emptyList())
+
+                                WorkspaceDetailScreen(
+                                    workspace = activeWorkspace,
+                                    messages = wsMessages,
+                                    tasks = wsTasks,
+                                    files = workspaceFiles,
+                                    editorState = fileEditorState,
+                                    consoleHistory = consoleHistory,
+                                    runState = runState,
+                                    onBack = { openWorkspaceId = null },
+                                    onSubmitGoal = { goal -> viewModel.submitGoalToCoordinator(activeWorkspace, goal) },
+                                    onRunSafeCalculatorExample = { viewModel.testSafeCalculatorFlow(activeWorkspace) },
+                                    onStopAll = { showStopAllConfirm = true },
+                                    onRefreshFiles = { viewModel.refreshWorkspaceFiles(activeWorkspace.rootPath) },
+                                    onOpenFile = { path -> viewModel.openWorkspaceFile(activeWorkspace.rootPath, path) },
+                                    onUpdateDraft = viewModel::updateDraftFileContent,
+                                    onSaveFile = { viewModel.saveOpenFileViaToolBroker(activeWorkspace) },
+                                    onRequestDeleteFile = { path -> viewModel.requestFileDeleteViaToolBroker(activeWorkspace, path) },
+                                    onCreateFile = { name, body -> viewModel.createNewWorkspaceFile(activeWorkspace, name, body) },
+                                    onRunConsoleCommand = { cmd -> viewModel.runConsoleCommand(activeWorkspace, cmd) },
+                                    contentPadding = PaddingValues(top = 4.dp, bottom = NexaSpacing.md)
+                                )
+                            } else {
+                                val screenPadding = PaddingValues(
+                                    start = NexaSpacing.screenHorizontal,
+                                    end = NexaSpacing.screenHorizontal,
+                                    top = NexaSpacing.sm,
+                                    bottom = bottomDockPadding
+                                )
+                                AnimatedContent(
+                                    targetState = currentDestination,
+                                    transitionSpec = {
+                                        fadeIn(tween(uiConfig.navDurationMs)) togetherWith fadeOut(tween(uiConfig.navDurationMs))
+                                    },
+                                    label = "nexa_nav_transition"
+                                ) { dest ->
+                                    when (dest) {
+                                        NexaDestination.HOME -> HomeDashboardScreen(
+                                            workspaces = workspaces,
+                                            runtimes = runtimes,
+                                            agents = allAgents,
+                                            tasks = allTasks,
+                                            pendingApprovals = pendingApprovals,
+                                            recentEvents = recentEvents,
+                                            termuxStatus = termuxStatus,
+                                            bridgeHealth = bridgeHealth,
+                                            runState = runState,
+                                            accessMode = settings.deviceAccessMode,
+                                            maxConcurrency = settings.maxConcurrentAgents,
+                                            onSetMaxConcurrency = viewModel::setMaxConcurrentAgents,
+                                            onRefreshBridge = viewModel::refreshTermuxAndBridge,
+                                            onOpenWorkspace = { id -> openWorkspaceId = id },
+                                            onNavigateToTeams = { currentDestination = NexaDestination.TEAMS },
+                                            onNavigateToActivity = { currentDestination = NexaDestination.ACTIVITY },
+                                            onNavigateToSettings = { currentDestination = NexaDestination.SETTINGS },
+                                            onRequestStopAll = { showStopAllConfirm = true },
+                                            contentPadding = screenPadding
+                                        )
+
+                                        NexaDestination.WORKSPACES -> WorkspacesScreen(
+                                            workspaces = workspaces,
+                                            teams = teams,
+                                            onOpenWorkspace = { id -> openWorkspaceId = id },
+                                            onCreateWorkspace = viewModel::createWorkspace,
+                                            onImportSafFolder = viewModel::importSafFolderIntoWorkspace,
+                                            onArchiveWorkspace = viewModel::archiveWorkspace,
+                                            contentPadding = screenPadding
+                                        )
+
+                                        NexaDestination.TEAMS -> TeamsScreen(
+                                            teams = teams,
+                                            allAgents = allAgents,
+                                            runtimes = runtimes,
+                                            skills = skills,
+                                            promptInstructions = promptInstructions,
+                                            externalTools = externalTools,
+                                            onCreateTeam = viewModel::createTeam,
+                                            onAddAgent = viewModel::addAgentToTeam,
+                                            onRemoveAgent = viewModel::removeAgent,
+                                            onUpdateTeamMode = viewModel::updateTeamMode,
+                                            onDownloadSkillFromUrl = viewModel::downloadSkillFromUrl,
+                                            onCreateCustomSkill = viewModel::createCustomSkill,
+                                            onToggleSkillEnabled = viewModel::toggleSkillEnabled,
+                                            onToggleSkillShared = viewModel::toggleSkillShared,
+                                            onDeleteSkill = viewModel::deleteSkill,
+                                            onSavePromptInstruction = viewModel::savePromptInstruction,
+                                            onTogglePromptEnabled = viewModel::togglePromptEnabled,
+                                            onTogglePromptShared = viewModel::togglePromptShared,
+                                            onDeletePromptInstruction = viewModel::deletePromptInstruction,
+                                            onAddExternalTool = viewModel::addExternalTool,
+                                            onToggleExternalToolEnabled = viewModel::toggleExternalToolEnabled,
+                                            onToggleExternalToolShared = viewModel::toggleExternalToolShared,
+                                            onDeleteExternalTool = viewModel::deleteExternalTool,
+                                            onProbeExternalTool = viewModel::probeExternalTool,
+                                            onProbeAllExternalTools = viewModel::probeAllExternalTools,
+                                            contentPadding = screenPadding
+                                        )
+
+                                        NexaDestination.ACTIVITY -> ActivityScreen(
+                                            pendingApprovals = pendingApprovals,
+                                            allApprovals = allApprovals,
+                                            recentEvents = recentEvents,
+                                            runtimes = runtimes,
+                                            captureState = captureState,
+                                            accessibilityState = accessibilityState,
+                                            onResolveApproval = viewModel::resolveApproval,
+                                            onMediaProjectionResult = viewModel::handleMediaProjectionResult,
+                                            onStopCapture = viewModel::stopScreenCapture,
+                                            onDeleteScreenshot = viewModel::deleteLastScreenshot,
+                                            onInspectAccessibilityTree = viewModel::inspectAccessibilityTreeNow,
+                                            contentPadding = PaddingValues(top = NexaSpacing.xs, bottom = bottomDockPadding)
+                                        )
+
+                                        NexaDestination.SETTINGS -> SettingsScreen(
+                                            settings = settings,
+                                            termuxStatus = termuxStatus,
+                                            bridgeHealth = bridgeHealth,
+                                            elevatedStatus = elevatedStatus,
+                                            permissionSnapshot = permissionSnapshot,
+                                            bridgeTokenPreview = bridgeTokenPreview,
+                                            accessibilityState = accessibilityState,
+                                            feasibilityMatrix = feasibilityMatrix,
+                                            onSetThemeMode = viewModel::setThemeMode,
+                                            onSetAccentTheme = viewModel::setAccentTheme,
+                                            onSetLiquidGlass = viewModel::setLiquidGlassEnabled,
+                                            onSetReducedMotion = viewModel::setReducedMotion,
+                                            onSetDeviceAccessMode = viewModel::setDeviceAccessMode,
+                                            onSetElevatedBackendMode = viewModel::setElevatedBackendMode,
+                                            onSetLinuxEnvironmentMode = viewModel::setLinuxEnvironmentMode,
+                                            onSetMaxConcurrency = viewModel::setMaxConcurrentAgents,
+                                            onToggleAccessibilityPaused = viewModel::toggleAccessibilityPaused,
+                                            onOpenAccessibilitySettings = viewModel::openAccessibilitySettings,
+                                            onRefreshBridge = viewModel::refreshTermuxAndBridge,
+                                            onRotateBridgeToken = viewModel::rotateBridgeToken,
+                                            onLaunchTermux = viewModel::launchTermux,
+                                            onConnectWirelessAdb = viewModel::connectWirelessAdb,
+                                            onPairWirelessAdb = viewModel::pairWirelessAdb,
+                                            onLaunchShizuku = viewModel::launchShizukuApp,
+                                            onStorageTreeGranted = viewModel::onStorageTreeGranted,
+                                            onRefreshPermissions = viewModel::refreshPermissionSnapshot,
+                                            onOpenBatterySettings = viewModel::openBatteryOptimizationSettings,
+                                            onOpenAppSettings = viewModel::openAppDetailsSettings,
+                                            onGetBridgeSetupCommands = viewModel::getBridgeSetupCommands,
+                                            onGetBridgeScriptSource = viewModel::getBridgeScriptSource,
+                                            onGetLinuxDistroSetupGuide = viewModel::getLinuxDistroSetupGuide,
+                                            onGetElevatedSetupGuide = viewModel::getElevatedSetupGuide,
+                                            onGetAntigravityGuide = viewModel::getAntigravitySetupGuide,
+                                            onGetOpenCodeGuide = viewModel::getOpenCodeSetupGuide,
+                                            onRequestStopAll = { showStopAllConfirm = true },
+                                            contentPadding = screenPadding
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    SnackbarHost(
+                        hostState = snackbarHostState,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = if (isExpandedWidth || activeWorkspace != null) 16.dp else 98.dp)
+                            .navigationBarsPadding()
+                    )
+
+                    // Interactive Liquid Glass Bottom Navigation Dock (Tap, Press-Hold & Horizontal Scrub)
+                    if (!isExpandedWidth && activeWorkspace == null) {
+                        InteractiveLiquidGlassDock(
+                            destinations = dockDestinations,
+                            selectedIndex = currentDestination.ordinal,
+                            onSelectIndex = { idx ->
+                                currentDestination = NexaDestination.entries[idx.coerceIn(0, NexaDestination.entries.lastIndex)]
+                            },
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .navigationBarsPadding()
+                                .padding(horizontal = NexaSpacing.md, vertical = NexaSpacing.xs)
+                        )
+                    }
+                }
+            }
+
+            if (showStopAllConfirm) {
+                AlertDialog(
+                    onDismissRequest = { showStopAllConfirm = false },
+                    title = { Text("Confirm Stop All?") },
+                    text = {
+                        Text(
+                            "Cancels active multi-agent loops, stops screen capture, pauses Accessibility automation, clears task permission grants, and instructs the Termux bridge to stop Nexa-owned sessions."
+                        )
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                showStopAllConfirm = false
+                                viewModel.executeEmergencyStopAll()
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = nexaColors.danger,
+                                contentColor = nexaColors.onDanger
+                            ),
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = NexaTouchTarget.minSize)
+                                .testTag("confirm_stop_all_button")
+                        ) { Text("Stop All Now") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showStopAllConfirm = false }) { Text("Cancel") }
+                    }
+                )
+            }
+
+            stopAllReport?.let { report ->
+                AlertDialog(
+                    onDismissRequest = { viewModel.clearStopAllReport() },
+                    title = { Text("Stop All Complete") },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("• Orchestration loops cancelled: ${report.cancelledOrchestrationJobs}")
+                            Text("• Termux bridge: ${report.bridgeNote}")
+                            Text("• Screen capture stopped: ${report.captureStopped}")
+                            Text("• Accessibility automation paused: ${report.accessibilityPaused}")
+                        }
+                    },
+                    confirmButton = {
+                        Button(onClick = { viewModel.clearStopAllReport() }) { Text("OK") }
+                    }
+                )
+            }
+        }
+    }
+}

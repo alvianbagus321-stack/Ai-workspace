@@ -1,0 +1,6 @@
+{
+  "name": "Nexa Agent Hub",
+  "description": "Native Android multi-agent AI workspace, ACP orchestration engine, Termux loopback bridge, and permissioned device tool broker.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

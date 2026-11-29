@@ -1,0 +1,651 @@
+package com.example.ui.screens
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Groups
+import androidx.compose.material.icons.outlined.PersonAdd
+import androidx.compose.material.icons.outlined.SmartToy
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.core.database.AgentEntity
+import com.example.core.database.AgentRuntimeEntity
+import com.example.core.database.AgentSkillEntity
+import com.example.core.database.AgentTeamEntity
+import com.example.core.database.ExternalToolEntity
+import com.example.core.database.PromptInstructionEntity
+import com.example.core.model.AgentRole
+import com.example.core.model.DeviceAccessMode
+import com.example.core.model.OrchestrationMode
+import com.example.core.model.PromptScope
+import com.example.ui.components.BentoTile
+import com.example.ui.components.EmptyStatePanel
+import com.example.ui.components.PrecisionHairlineDivider
+import com.example.ui.components.PrecisionSectionGroup
+import com.example.ui.components.SegmentedCapsuleBar
+import com.example.ui.components.StatusDotLabel
+import com.example.ui.components.TactileGlassCircleButton
+import com.example.ui.theme.LocalNexaColors
+import com.example.ui.theme.NexaBorder
+import com.example.ui.theme.NexaIconSize
+import com.example.ui.theme.NexaRadius
+import com.example.ui.theme.NexaSpacing
+import com.example.ui.theme.NexaTouchTarget
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun TeamsScreen(
+    teams: List<AgentTeamEntity>,
+    allAgents: List<AgentEntity>,
+    runtimes: List<AgentRuntimeEntity>,
+    skills: List<AgentSkillEntity>,
+    promptInstructions: List<PromptInstructionEntity>,
+    externalTools: List<ExternalToolEntity>,
+    onCreateTeam: (name: String, description: String, mode: OrchestrationMode, maxConcurrency: Int) -> Unit,
+    onAddAgent: (teamId: String, name: String, role: AgentRole, runtimeId: String, modelLabel: String, permissionMode: DeviceAccessMode) -> Unit,
+    onRemoveAgent: (String) -> Unit,
+    onUpdateTeamMode: (AgentTeamEntity, OrchestrationMode) -> Unit,
+    onDownloadSkillFromUrl: (url: String, optionalName: String, category: String) -> Unit,
+    onCreateCustomSkill: (name: String, category: String, description: String, markdown: String, shared: Boolean) -> Unit,
+    onToggleSkillEnabled: (String, Boolean) -> Unit,
+    onToggleSkillShared: (String, Boolean) -> Unit,
+    onDeleteSkill: (AgentSkillEntity) -> Unit,
+    onSavePromptInstruction: (existingId: String?, title: String, scope: PromptScope, content: String, shared: Boolean) -> Unit,
+    onTogglePromptEnabled: (String, Boolean) -> Unit,
+    onTogglePromptShared: (String, Boolean) -> Unit,
+    onDeletePromptInstruction: (String) -> Unit,
+    onAddExternalTool: (name: String, category: String, binary: String, defaultArgs: String, installCmd: String, skillUrl: String, description: String) -> Unit,
+    onToggleExternalToolEnabled: (String, Boolean) -> Unit,
+    onToggleExternalToolShared: (String, Boolean) -> Unit,
+    onDeleteExternalTool: (ExternalToolEntity) -> Unit,
+    onProbeExternalTool: (ExternalToolEntity) -> Unit,
+    onProbeAllExternalTools: () -> Unit,
+    contentPadding: PaddingValues
+) {
+    val nexaColors = LocalNexaColors.current
+    var activeSectionIndex by remember { mutableStateOf(0) } // 0=Squads, 1=Tools, 2=Skills, 3=Prompts
+    var selectedTeamId by remember(teams) {
+        mutableStateOf(teams.firstOrNull()?.id)
+    }
+    var showCreateTeamDialog by remember { mutableStateOf(false) }
+    var addAgentTargetTeamId by remember { mutableStateOf<String?>(null) }
+    var inspectedAgent by remember { mutableStateOf<AgentEntity?>(null) }
+
+    var showDownloadSkillDialog by remember { mutableStateOf(false) }
+    var showCreateSkillDialog by remember { mutableStateOf(false) }
+    var inspectedSkill by remember { mutableStateOf<AgentSkillEntity?>(null) }
+    var showPromptDialog by remember { mutableStateOf(false) }
+    var editingPrompt by remember { mutableStateOf<PromptInstructionEntity?>(null) }
+    var showAddToolDialog by remember { mutableStateOf(false) }
+    var inspectedTool by remember { mutableStateOf<ExternalToolEntity?>(null) }
+
+    val activeTeam = teams.firstOrNull { it.id == selectedTeamId } ?: teams.firstOrNull()
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = contentPadding,
+        verticalArrangement = Arrangement.spacedBy(NexaSpacing.lg)
+    ) {
+        // Editorial Top Header + Context-Aware Circular Create Button
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "${teams.size} SQUADS · ${externalTools.count { it.enabled }} TOOLS · ${skills.count { it.enabled && it.sharedWithAllAgents }} SKILLS",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = when (activeSectionIndex) {
+                            1 -> "CLI Tools"
+                            2 -> "Shared Skills"
+                            3 -> "Prompt Rules"
+                            else -> "AI Teams"
+                        },
+                        style = MaterialTheme.typography.headlineMedium,
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                }
+                TactileGlassCircleButton(
+                    icon = Icons.Outlined.Add,
+                    contentDescription = when (activeSectionIndex) {
+                        1 -> "Add external CLI tool"
+                        2 -> "Add custom skill"
+                        3 -> "Add prompt instruction"
+                        else -> "Create team"
+                    },
+                    onClick = {
+                        when (activeSectionIndex) {
+                            1 -> showAddToolDialog = true
+                            2 -> showCreateSkillDialog = true
+                            3 -> {
+                                editingPrompt = null
+                                showPromptDialog = true
+                            }
+                            else -> showCreateTeamDialog = true
+                        }
+                    },
+                    active = true,
+                    modifier = Modifier.testTag("create_team_button")
+                )
+            }
+        }
+
+        // Top Segmented Capsule Switcher: Squads | Tools | Skills | Prompts
+        item {
+            SegmentedCapsuleBar(
+                labels = listOf("Squads", "Tools", "Skills", "Prompts"),
+                selectedIndex = activeSectionIndex,
+                onSelect = { activeSectionIndex = it },
+                tagPrefix = "teams_hub_tab"
+            )
+        }
+
+        if (activeSectionIndex == 1) {
+            externalToolsListItems(
+                externalTools = externalTools,
+                onOpenAddToolDialog = { showAddToolDialog = true },
+                onProbeAllTools = onProbeAllExternalTools,
+                onInspectTool = { inspectedTool = it },
+                onToggleEnabled = onToggleExternalToolEnabled,
+                onToggleShared = onToggleExternalToolShared,
+                onDeleteTool = onDeleteExternalTool
+            )
+        } else if (activeSectionIndex == 2) {
+            sharedSkillsListItems(
+                skills = skills,
+                onOpenDownloadDialog = { showDownloadSkillDialog = true },
+                onOpenCreateSkillDialog = { showCreateSkillDialog = true },
+                onInspectSkill = { inspectedSkill = it },
+                onToggleEnabled = onToggleSkillEnabled,
+                onToggleShared = onToggleSkillShared,
+                onDeleteSkill = onDeleteSkill
+            )
+        } else if (activeSectionIndex == 3) {
+            promptInstructionsListItems(
+                instructions = promptInstructions,
+                onOpenCreatePromptDialog = {
+                    editingPrompt = null
+                    showPromptDialog = true
+                },
+                onEditPrompt = {
+                    editingPrompt = it
+                    showPromptDialog = true
+                },
+                onToggleEnabled = onTogglePromptEnabled,
+                onToggleShared = onTogglePromptShared,
+                onDeletePrompt = onDeletePromptInstruction
+            )
+        } else if (teams.isEmpty()) {
+            item {
+                EmptyStatePanel(
+                    icon = Icons.Outlined.Groups,
+                    title = "No Agent Teams",
+                    message = "Create a multi-agent team combining Antigravity CLI, OpenCode, or ACP workers.",
+                    actionLabel = "Create Team",
+                    onAction = { showCreateTeamDialog = true }
+                )
+            }
+        } else if (activeTeam != null) {
+            // Horizontal Team Selector Pills (eliminates wall-of-cards scrolling!)
+            item {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(NexaSpacing.xs)) {
+                    items(teams, key = { it.id }) { team ->
+                        val isSelected = team.id == activeTeam.id
+                        Surface(
+                            shape = RoundedCornerShape(NexaRadius.pill),
+                            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainer,
+                            border = BorderStroke(
+                                NexaBorder.hairline,
+                                if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                            ),
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 42.dp)
+                                .clip(RoundedCornerShape(NexaRadius.pill))
+                                .clickable { selectedTeamId = team.id }
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = team.name,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (isSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Focused Team Overview + Tactile Mode Switcher
+            val members = allAgents.filter { it.teamId == activeTeam.id }
+            val currentMode = runCatching { OrchestrationMode.valueOf(activeTeam.orchestrationMode) }
+                .getOrDefault(OrchestrationMode.HYBRID)
+
+            item {
+                BentoTile(highlighted = true, modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = if (activeTeam.isTemplate) "TEMPLATE SQUAD" else "CUSTOM SQUAD",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(activeTeam.name, style = MaterialTheme.typography.headlineSmall)
+                            Text(
+                                text = activeTeam.description,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(Modifier.width(NexaSpacing.xs))
+                        TactileGlassCircleButton(
+                            icon = Icons.Outlined.PersonAdd,
+                            contentDescription = "Add agent to ${activeTeam.name}",
+                            onClick = { addAgentTargetTeamId = activeTeam.id },
+                            size = 48.dp,
+                            modifier = Modifier.testTag("add_agent_to_${activeTeam.id}")
+                        )
+                    }
+
+                    Spacer(Modifier.height(NexaSpacing.md))
+
+                    SegmentedCapsuleBar(
+                        labels = OrchestrationMode.entries.map { it.label },
+                        selectedIndex = currentMode.ordinal,
+                        onSelect = { idx -> onUpdateTeamMode(activeTeam, OrchestrationMode.entries[idx]) },
+                        tagPrefix = "team_mode"
+                    )
+                }
+            }
+
+            // 2-Column Agent Roster Bento Grid (Tap any tile for structured Agent Detail BottomSheet)
+            if (members.isEmpty()) {
+                item {
+                    EmptyStatePanel(
+                        icon = Icons.Outlined.SmartToy,
+                        title = "No Agents Assigned",
+                        message = "Tap + above to assign a Coordinator, Developer, Reviewer, or Tester instance to this team."
+                    )
+                }
+            } else {
+                val pairs = members.chunked(2)
+                items(pairs.size) { rowIdx ->
+                    val pair = pairs[rowIdx]
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(NexaSpacing.sm)
+                    ) {
+                        pair.forEach { agent ->
+                            val rt = runtimes.firstOrNull { it.id == agent.runtimeId }
+                            val isCoord = agent.role == AgentRole.COORDINATOR.name
+                            BentoTile(
+                                accentBorder = if (isCoord) MaterialTheme.colorScheme.primary else null,
+                                onClick = { inspectedAgent = agent },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                if (isCoord) MaterialTheme.colorScheme.primaryContainer
+                                                else MaterialTheme.colorScheme.surfaceContainerHigh
+                                            ),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.SmartToy,
+                                            contentDescription = null,
+                                            tint = if (isCoord) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                            modifier = Modifier.size(NexaIconSize.sm)
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { onRemoveAgent(agent.id) },
+                                        modifier = Modifier.size(36.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.DeleteOutline,
+                                            contentDescription = "Remove ${agent.name}",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(NexaIconSize.xs)
+                                        )
+                                    }
+                                }
+
+                                Spacer(Modifier.height(NexaSpacing.sm))
+
+                                Text(
+                                    text = agent.role,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (isCoord) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = agent.name,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = rt?.displayName ?: agent.runtimeId,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(Modifier.height(NexaSpacing.xs))
+                                StatusDotLabel(
+                                    label = agent.status.lowercase(),
+                                    color = if (agent.status == "RUNNING") nexaColors.success else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        if (pair.size == 1) {
+                            Spacer(Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showCreateTeamDialog) {
+        var name by remember { mutableStateOf("") }
+        var desc by remember { mutableStateOf("") }
+        var mode by remember { mutableStateOf(OrchestrationMode.HYBRID) }
+        AlertDialog(
+            onDismissRequest = { showCreateTeamDialog = false },
+            title = { Text("Create AI Team") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(NexaSpacing.xs)) {
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = { Text("Team Name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = desc,
+                        onValueChange = { desc = it },
+                        label = { Text("Purpose") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(OrchestrationMode.entries) { m ->
+                            FilterChip(selected = m == mode, onClick = { mode = m }, label = { Text(m.label) })
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    if (name.isNotBlank()) {
+                        onCreateTeam(name, desc, mode, 2)
+                        showCreateTeamDialog = false
+                    }
+                }) { Text("Create") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCreateTeamDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    addAgentTargetTeamId?.let { targetTeamId ->
+        var name by remember { mutableStateOf("") }
+        var role by remember { mutableStateOf(AgentRole.DEVELOPER) }
+        var runtimeId by remember {
+            mutableStateOf(runtimes.firstOrNull { it.id == "rt_opencode" }?.id ?: runtimes.firstOrNull()?.id.orEmpty())
+        }
+        var modelLabel by remember { mutableStateOf("Runtime default") }
+        val selectedRuntime = runtimes.firstOrNull { it.id == runtimeId }
+
+        AlertDialog(
+            onDismissRequest = { addAgentTargetTeamId = null },
+            title = { Text("Add Agent Instance") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(NexaSpacing.xs)) {
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = { Text("Agent Name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text("Role", style = MaterialTheme.typography.labelLarge)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(AgentRole.entries) { r ->
+                            FilterChip(selected = r == role, onClick = { role = r }, label = { Text(r.label) })
+                        }
+                    }
+                    Text("Runtime", style = MaterialTheme.typography.labelLarge)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(runtimes) { rt ->
+                            FilterChip(
+                                selected = rt.id == runtimeId,
+                                onClick = { runtimeId = rt.id },
+                                label = { Text(rt.displayName) }
+                            )
+                        }
+                    }
+                    selectedRuntime?.let { rt ->
+                        Text(
+                            text = rt.authGuidance,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    OutlinedTextField(
+                        value = modelLabel,
+                        onValueChange = { modelLabel = it },
+                        label = { Text("Model / Provider Note") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    if (name.isNotBlank() && runtimeId.isNotBlank()) {
+                        onAddAgent(targetTeamId, name, role, runtimeId, modelLabel, DeviceAccessMode.WORKSPACE_ONLY)
+                        addAgentTargetTeamId = null
+                    }
+                }) { Text("Add Agent") }
+            },
+            dismissButton = {
+                TextButton(onClick = { addAgentTargetTeamId = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    inspectedAgent?.let { agent ->
+        val rt = runtimes.firstOrNull { it.id == agent.runtimeId }
+        ModalBottomSheet(
+            onDismissRequest = { inspectedAgent = null },
+            containerColor = MaterialTheme.colorScheme.surface,
+            contentColor = MaterialTheme.colorScheme.onSurface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = NexaSpacing.md)
+                    .padding(bottom = NexaSpacing.lg),
+                verticalArrangement = Arrangement.spacedBy(NexaSpacing.sm)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(agent.name, style = MaterialTheme.typography.headlineSmall)
+                        Text(
+                            text = "${agent.role} · ${agent.modelLabel}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    StatusDotLabel(
+                        label = agent.status.lowercase(),
+                        color = if (agent.status == "RUNNING") nexaColors.success else MaterialTheme.colorScheme.primary
+                    )
+                }
+
+                PrecisionSectionGroup {
+                    AgentDetailKvRow("Runtime", rt?.displayName ?: agent.runtimeId)
+                    PrecisionHairlineDivider()
+                    AgentDetailKvRow("Protocol", "${rt?.protocolType ?: "ACP"} (${rt?.executableCommand.orEmpty()} ${rt?.acpArgs.orEmpty()}".trim() + ")")
+                    PrecisionHairlineDivider()
+                    AgentDetailKvRow("Auth State", rt?.authState ?: "UNKNOWN")
+                    PrecisionHairlineDivider()
+                    AgentDetailKvRow("Permission Scope", agent.permissionMode)
+                    PrecisionHairlineDivider()
+                    AgentDetailKvRow("Last Activity", agent.lastActivitySummary.ifBlank { "Idle" })
+                    if (rt != null) {
+                        PrecisionHairlineDivider()
+                        AgentDetailKvRow(
+                            "Capabilities",
+                            "ACP=${rt.supportsAcp} · Resume=${rt.supportsSessionResume} · Image=${rt.supportsImageInput} · MCP=${rt.supportsExternalMcpTools}"
+                        )
+                    }
+                }
+
+                Button(
+                    onClick = { inspectedAgent = null },
+                    shape = RoundedCornerShape(NexaRadius.pill),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = NexaTouchTarget.minSize)
+                ) {
+                    Text("Close")
+                }
+            }
+        }
+    }
+
+    if (showDownloadSkillDialog) {
+        DownloadSkillUrlDialog(
+            onDismiss = { showDownloadSkillDialog = false },
+            onConfirm = onDownloadSkillFromUrl
+        )
+    }
+
+    if (showCreateSkillDialog) {
+        CreateCustomSkillDialog(
+            onDismiss = { showCreateSkillDialog = false },
+            onConfirm = onCreateCustomSkill
+        )
+    }
+
+    inspectedSkill?.let { skill ->
+        SkillDetailBottomSheet(
+            skill = skill,
+            onDismiss = { inspectedSkill = null }
+        )
+    }
+
+    if (showPromptDialog) {
+        EditPromptInstructionDialog(
+            initial = editingPrompt,
+            onDismiss = { showPromptDialog = false },
+            onConfirm = onSavePromptInstruction
+        )
+    }
+
+    if (showAddToolDialog) {
+        AddExternalToolDialog(
+            onDismiss = { showAddToolDialog = false },
+            onConfirm = onAddExternalTool
+        )
+    }
+
+    inspectedTool?.let { tool ->
+        ExternalToolDetailBottomSheet(
+            tool = tool,
+            onProbeTool = onProbeExternalTool,
+            onDownloadLinkedSkill = onDownloadSkillFromUrl,
+            onDismiss = { inspectedTool = null }
+        )
+    }
+}
+
+@Composable
+private fun AgentDetailKvRow(label: String, value: String) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = NexaSpacing.md, vertical = NexaSpacing.sm),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Text(
+            text = label.uppercase(),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+    }
+}

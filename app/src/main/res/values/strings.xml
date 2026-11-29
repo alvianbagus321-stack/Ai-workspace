@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Nexa Agent Hub</string>
+    <string name="accessibility_service_label">Nexa Agent Hub Device Assistant</string>
+    <string name="accessibility_service_description">Optional, task-scoped UI inspection and navigation for user-authorized AI agent tasks. Disabled by default, pauses immediately on demand, masks password fields, and never monitors screens in the background.</string>
+    <string name="notification_channel_capture">Active Screen Capture</string>
+    <string name="notification_channel_capture_desc">Visible ongoing indicator while a user-authorized screen capture session is active.</string>
+    <string name="notification_channel_orchestration">Agent Orchestration</string>
+    <string name="notification_channel_orchestration_desc">Status updates for active multi-agent tasks and pending approvals.</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_workspaces">Workspaces</string>
+    <string name="nav_teams">AI Teams</string>
+    <string name="nav_activity">Activity</string>
+    <string name="nav_settings">Settings</string>
+    <string name="action_stop_all">Stop All</string>
+    <string name="action_approve_once">Approve Once</string>
+    <string name="action_approve_task">Approve for Task</string>
+    <string name="action_deny">Deny</string>
+</resources>
