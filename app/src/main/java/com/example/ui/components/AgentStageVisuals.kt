@@ -255,7 +255,7 @@ fun OrchestrationCoreStage(
                 modifier = Modifier
                     .defaultMinSize(minHeight = 40.dp)
                     .clickable(onClick = onProbeBridge)
-                    .testTag("refresh_bridge_button")
+                    .testTag("core_stage_bridge_pill")
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),

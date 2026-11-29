@@ -9,14 +9,20 @@ import androidx.compose.ui.unit.dp
  * All screens and components must reference these tokens instead of scattering arbitrary values.
  */
 object NexaSpacing {
+    val xxxs = 2.dp
     val xxs = 4.dp
+    val xsPlus = 6.dp
     val xs = 8.dp
     val sm = 12.dp
+    val smPlus = 14.dp
     val md = 16.dp
+    val mdPlus = 20.dp
     val lg = 24.dp
     val xl = 32.dp
-    val sectionGap = 24.dp
+    val xxl = 40.dp
+    val sectionGap = 20.dp
     val screenHorizontal = 16.dp
+    val dockClearance = 132.dp
 }
 
 object NexaRadius {
@@ -43,6 +49,8 @@ object NexaIconSize {
 
 object NexaTouchTarget {
     val minSize = 48.dp
+    val heroButtonHeight = 52.dp
+    val dockHeight = 68.dp
 }
 
 object NexaMotion {

@@ -267,33 +267,7 @@ fun TeamsScreen(
                 )
             }
         } else if (activeTeam != null) {
-            // Plain-language explanation of what a Squad is for
-            item {
-                BentoTile(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(NexaSpacing.sm),
-                        verticalAlignment = Alignment.Top
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Info,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(NexaIconSize.md)
-                        )
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text("Apa fungsi Squad?", style = MaterialTheme.typography.titleSmall)
-                            Text(
-                                text = "Squad adalah tim AI yang bekerja bareng di proyekmu: Coordinator merencanakan tugas, Developer mengedit kode/CLI, Reviewer mengaudit, dan Tester memverifikasi. Semua agent di Squad otomatis berbagi Tools, Skills, dan Prompt Rules.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Horizontal Team Selector Pills (eliminates wall-of-cards scrolling!)
+            // Horizontal Team Selector Pills (48.dp touch target)
             item {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(NexaSpacing.xs)) {
                     items(teams, key = { it.id }) { team ->
@@ -306,12 +280,12 @@ fun TeamsScreen(
                                 if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
                             ),
                             modifier = Modifier
-                                .defaultMinSize(minHeight = 42.dp)
+                                .defaultMinSize(minHeight = NexaTouchTarget.minSize)
                                 .clip(RoundedCornerShape(NexaRadius.pill))
                                 .clickable { selectedTeamId = team.id }
                         ) {
                             Box(
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                modifier = Modifier.padding(horizontal = NexaSpacing.md, vertical = NexaSpacing.sm),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
@@ -337,7 +311,7 @@ fun TeamsScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.Top
                     ) {
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(NexaSpacing.xxs)) {
                             Text(
                                 text = if (activeTeam.isTemplate) "TEMPLATE SQUAD" else "CUSTOM SQUAD",
                                 style = MaterialTheme.typography.labelSmall,
@@ -351,19 +325,19 @@ fun TeamsScreen(
                             )
                         }
                         Spacer(Modifier.width(NexaSpacing.xs))
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(NexaSpacing.xsPlus)) {
                             TactileGlassCircleButton(
                                 icon = Icons.Outlined.PersonAdd,
                                 contentDescription = "Add agent to ${activeTeam.name}",
                                 onClick = { addAgentTargetTeamId = activeTeam.id },
-                                size = 44.dp,
+                                size = NexaTouchTarget.minSize,
                                 modifier = Modifier.testTag("add_agent_to_${activeTeam.id}")
                             )
                             TactileGlassCircleButton(
                                 icon = Icons.Outlined.DeleteOutline,
                                 contentDescription = "Delete squad ${activeTeam.name}",
                                 onClick = { teamPendingDelete = activeTeam },
-                                size = 44.dp,
+                                size = NexaTouchTarget.minSize,
                                 tint = nexaColors.danger,
                                 accentColor = nexaColors.danger,
                                 modifier = Modifier.testTag("delete_team_${activeTeam.id}")
@@ -384,7 +358,7 @@ fun TeamsScreen(
 
                     Button(
                         onClick = { onChatWithTeam(activeTeam.id) },
-                        shape = RoundedCornerShape(NexaRadius.pill),
+                        shape = RoundedCornerShape(NexaRadius.md),
                         modifier = Modifier
                             .fillMaxWidth()
                             .defaultMinSize(minHeight = NexaTouchTarget.minSize)
@@ -393,10 +367,10 @@ fun TeamsScreen(
                         Icon(
                             imageVector = Icons.AutoMirrored.Outlined.Chat,
                             contentDescription = null,
-                            modifier = Modifier.size(NexaIconSize.xs)
+                            modifier = Modifier.size(NexaIconSize.sm)
                         )
-                        Spacer(Modifier.width(6.dp))
-                        Text("Chat dengan Squad Ini")
+                        Spacer(Modifier.width(NexaSpacing.xs))
+                        Text("Open Squad Chat")
                     }
                 }
             }
@@ -433,7 +407,7 @@ fun TeamsScreen(
                                 ) {
                                     Box(
                                         modifier = Modifier
-                                            .size(36.dp)
+                                            .size(NexaSpacing.xxl)
                                             .clip(CircleShape)
                                             .background(
                                                 if (isCoord) MaterialTheme.colorScheme.primaryContainer
@@ -450,13 +424,13 @@ fun TeamsScreen(
                                     }
                                     IconButton(
                                         onClick = { onRemoveAgent(agent.id) },
-                                        modifier = Modifier.size(36.dp)
+                                        modifier = Modifier.size(NexaTouchTarget.minSize)
                                     ) {
                                         Icon(
                                             imageVector = Icons.Outlined.DeleteOutline,
                                             contentDescription = "Remove ${agent.name}",
                                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.size(NexaIconSize.xs)
+                                            modifier = Modifier.size(NexaIconSize.sm)
                                         )
                                     }
                                 }

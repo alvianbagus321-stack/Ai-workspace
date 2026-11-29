@@ -102,11 +102,11 @@ val NexaTypography = Typography(
         letterSpacing = 0.25.sp
     ),
     labelSmall = TextStyle(
-        fontFamily = JetBrainsMonoFamily,
-        fontWeight = FontWeight.Normal,
-        fontSize = 10.5.sp,
-        lineHeight = 14.sp,
-        letterSpacing = 0.2.sp,
+        fontFamily = IbmPlexSansFamily,
+        fontWeight = FontWeight.Medium,
+        fontSize = 11.5.sp,
+        lineHeight = 16.sp,
+        letterSpacing = 0.15.sp,
         fontFeatureSettings = "tnum"
     )
 )

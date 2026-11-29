@@ -36,7 +36,7 @@ data class NexaSettings(
     val grantedStorageLabel: String? = null,
     val activeProfileId: String = "default",
     val savedProfiles: List<String> = listOf("default", "work", "personal"),
-    val onboardingCompleted: Boolean = false,
+    val onboardingCompleted: Boolean = true,
     val isHydrated: Boolean = false
 )
 
@@ -100,7 +100,7 @@ class NexaPreferencesRepository(private val context: Context) {
                 ?.distinct()
                 ?.takeIf { it.isNotEmpty() }
                 ?: listOf("default", "work", "personal"),
-            onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
+            onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: true,
             isHydrated = true
         )
     }

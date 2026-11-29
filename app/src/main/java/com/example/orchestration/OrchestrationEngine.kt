@@ -21,6 +21,7 @@ import com.example.core.model.ToolCallStatus
 import com.example.device.DeviceToolBroker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -96,6 +97,8 @@ class OrchestrationEngine(
     val runState: StateFlow<OrchestrationRunState> = _runState.asStateFlow()
 
     private val activeJobs = ConcurrentHashMap<String, Job>()
+    private val activeRunAgentNames = ConcurrentHashMap<String, String>()
+    private val busyAgentIds = ConcurrentHashMap.newKeySet<String>()
     private val assignedTaskLocks = ConcurrentHashMap.newKeySet<String>()
     private val isolatedFileLocks = ConcurrentHashMap<String, String>()
 
@@ -106,9 +109,8 @@ class OrchestrationEngine(
     private var cancelCurrentOpRequested: Boolean = false
 
     /**
-     * Submits a user goal to the team Coordinator, decomposes it into real dependency-tracked tasks,
-     * records Plan v1 in SteeringController, honors live steering/pause/reroute/handoff at safe boundaries,
-     * and produces an honest verified consolidation report.
+     * Submits a user goal to the team Coordinator or an available Squad agent in an isolated terminal session,
+     * allowing multiple agents and commands to run concurrently without waiting for previous runs to finish.
      */
     fun dispatchUserGoal(
         workspace: WorkspaceEntity,
@@ -125,14 +127,40 @@ class OrchestrationEngine(
         pauseRequested = false
         cancelCurrentOpRequested = false
 
-        val job = scope.launch {
+        val job = scope.launch(Dispatchers.Default) {
+            var assignedPrimaryAgentId: String? = null
             try {
-                val directAgent = targetAgentId?.let { repository.getAgentById(it) }
+                val explicitAgent = targetAgentId?.let { repository.getAgentById(it) }
+                val team = repository.getTeamById(teamId)
+                val agents = repository.getAgentsByTeam(teamId)
+
+                // In Auto Squad mode (explicitAgent == null), if the default coordinator is currently busy
+                // executing another command, automatically pick an idle Squad member so commands run in parallel without waiting!
+                val defaultCoord = agents.firstOrNull { it.role == AgentRole.COORDINATOR.name } ?: agents.firstOrNull()
+                val autoAssignedAgent = if (explicitAgent != null) {
+                    explicitAgent
+                } else if (defaultCoord != null && defaultCoord.id in busyAgentIds && agents.size > 1) {
+                    agents.firstOrNull { it.id !in busyAgentIds } ?: defaultCoord
+                } else {
+                    defaultCoord
+                }
+
+                val coordinator = autoAssignedAgent
+                if (coordinator == null) {
+                    postSystemNotice(workspace.id, sessionId, "No agents configured in selected team. Add a Coordinator in AI Teams.")
+                    return@launch
+                }
+
+                assignedPrimaryAgentId = coordinator.id
+                busyAgentIds.add(coordinator.id)
+                activeRunAgentNames[runId] = coordinator.name
+
                 val activeExternalTools = repository.getEnabledSharedExternalTools()
                 val activeMcpTools = activeExternalTools.filter {
                     it.category.contains("MCP", ignoreCase = true) || it.slug.endsWith("-mcp")
                 }
                 val initialMcpLabel = activeMcpTools.firstOrNull()?.name
+                val runningNames = activeRunAgentNames.values.distinct().joinToString(", ").ifBlank { coordinator.name }
 
                 _runState.value = OrchestrationRunState(
                     isRunning = true,
@@ -141,11 +169,15 @@ class OrchestrationEngine(
                     activeWorkspaceId = workspace.id,
                     activeSessionId = sessionId,
                     currentStage = ExecutionLoopStage.USER_GOAL,
-                    activeSummary = if (directAgent != null) "Goal received by ${directAgent.name}" else "Goal received by Coordinator",
-                    activeJobCount = activeJobs.size + 1,
-                    activeAgentId = directAgent?.id ?: "agent_coord",
-                    activeAgentName = directAgent?.name ?: "Atlas Coordinator",
-                    activeAgentRole = directAgent?.role ?: AgentRole.COORDINATOR.name,
+                    activeSummary = if (activeRunAgentNames.size > 1) {
+                        "${activeRunAgentNames.size} agents running in parallel ($runningNames)"
+                    } else {
+                        "Executing on ${coordinator.name} (isolated terminal session)"
+                    },
+                    activeJobCount = maxOf(activeJobs.size, activeRunAgentNames.size),
+                    activeAgentId = coordinator.id,
+                    activeAgentName = runningNames,
+                    activeAgentRole = coordinator.role,
                     connectedMcpToolLabel = initialMcpLabel,
                     currentPlanVersion = steeringController.getPlanVersionsForWorkspace(workspace.id).size + 1
                 )
@@ -159,36 +191,27 @@ class OrchestrationEngine(
                         senderAgentId = "user",
                         senderLabel = "You",
                         senderRole = "USER",
-                        recipientAgentId = directAgent?.name ?: "COORDINATOR",
+                        recipientAgentId = coordinator.name,
                         messageType = MessageType.USER_GOAL.name,
                         content = goalText.trim()
                     )
                 )
 
-                val team = repository.getTeamById(teamId)
-                val agents = repository.getAgentsByTeam(teamId)
-                val coordinator = directAgent
-                    ?: agents.firstOrNull { it.role == AgentRole.COORDINATOR.name }
-                    ?: agents.firstOrNull()
-                val developer = directAgent
+                val developer = explicitAgent
+                    ?: agents.firstOrNull { it.role == AgentRole.DEVELOPER.name && it.id != coordinator.id }
                     ?: agents.firstOrNull { it.role == AgentRole.DEVELOPER.name }
                     ?: coordinator
-                val reviewer = if (directAgent != null) null else agents.firstOrNull { it.role == AgentRole.REVIEWER.name }
-                val tester = if (directAgent != null) directAgent else agents.firstOrNull { it.role == AgentRole.TESTER.name }
-
-                if (coordinator == null) {
-                    postSystemNotice(workspace.id, sessionId, "No agents configured in selected team. Add a Coordinator in AI Teams.")
-                    return@launch
-                }
+                val reviewer = if (explicitAgent != null) null else agents.firstOrNull { it.role == AgentRole.REVIEWER.name }
+                val tester = if (explicitAgent != null) explicitAgent else agents.firstOrNull { it.role == AgentRole.TESTER.name }
 
                 // 2. Planner Stage — load active shared skills, MCP servers & prompt instructions
                 updateStage(
                     workspaceId = workspace.id,
                     stage = ExecutionLoopStage.PLANNER,
-                    summary = "${coordinator.name} loading shared skills, MCP tools & building plan...",
+                    summary = "${coordinator.name} preparing isolated terminal session...",
                     agent = coordinator
                 )
-                repository.updateAgentStatus(coordinator.id, AgentStatus.PLANNING.name, "Loading shared skills & prompt rules")
+                repository.updateAgentStatus(coordinator.id, AgentStatus.PLANNING.name, "Preparing isolated terminal session")
 
                 val activeSharedSkills = repository.getEnabledSharedSkills()
                 val activePrompts = repository.getEnabledPromptInstructions().filter { instr ->
@@ -238,43 +261,41 @@ class OrchestrationEngine(
                     ?: OrchestrationMode.HYBRID
                 val activeConstraints = steeringController.getConstraintsForWorkspace(workspace.id)
 
-                repository.insertMessage(
-                    AgentMessageEntity(
-                        id = "msg_${UUID.randomUUID().toString().take(8)}",
-                        workspaceId = workspace.id,
-                        sessionId = sessionId,
-                        senderAgentId = coordinator.id,
-                        senderLabel = coordinator.name,
-                        senderRole = if (directAgent != null) directAgent.role else AgentRole.COORDINATOR.name,
-                        recipientAgentId = "TEAM",
-                        messageType = MessageType.COORDINATOR_PLAN.name,
-                        content = buildString {
-                            appendLine("Plan v${initialPlanSnap.versionNumber} · Run $runId")
-                            if (directAgent != null) {
-                                appendLine("Direct Agent Bot Mode: ${directAgent.name} (${directAgent.role}) · Directory: ${workspace.name}")
-                            } else {
-                                appendLine("Orchestration Mode: ${mode.label} (Concurrency limit: $maxConcurrency) · Linux Env: ${linuxMode.label}")
-                            }
-                            if (activeConstraints.isNotEmpty()) {
-                                appendLine("Active Steering Constraints (${activeConstraints.size}): ${activeConstraints.joinToString(" | ")}")
-                            }
-                            if (activePrompts.isNotEmpty()) {
-                                appendLine("Active Prompt Instructions (${activePrompts.size}): ${activePrompts.joinToString(" · ") { it.title }}")
-                            }
-                            if (activeSharedSkills.isNotEmpty()) {
-                                appendLine("Shared Agent Skills Loaded (${activeSharedSkills.size}): ${activeSharedSkills.joinToString(", ") { it.name }}")
-                            }
-                            if (activeExternalTools.isNotEmpty()) {
-                                appendLine("Registered MCP & CLI Tools (${activeExternalTools.size}): ${activeExternalTools.joinToString(", ") { "${it.name} [${it.slug}]" }}")
-                            }
-                            appendLine("Planned ${plannedTasks.size} action(s) in '${workspace.name}':")
-                            plannedTasks.forEachIndexed { idx, task ->
-                                val deps = if (task.dependencyIdsCsv.isBlank()) "independent" else "depends on ${task.dependencyIdsCsv}"
-                                appendLine("${idx + 1}. [${task.assignedAgentName}] (${task.priority}) ${task.title} ($deps)")
-                            }
-                        }.trim()
+                val isDirectSingleAiPrompt = plannedTasks.size == 1 && (
+                    plannedTasks.first().title.startsWith("Execute AI Agent Response", ignoreCase = true) ||
+                        plannedTasks.first().title.startsWith("Run Terminal Command", ignoreCase = true)
                     )
-                )
+
+                if (!isDirectSingleAiPrompt) {
+                    repository.insertMessage(
+                        AgentMessageEntity(
+                            id = "msg_${UUID.randomUUID().toString().take(8)}",
+                            workspaceId = workspace.id,
+                            sessionId = sessionId,
+                            senderAgentId = coordinator.id,
+                            senderLabel = coordinator.name,
+                            senderRole = explicitAgent?.role ?: AgentRole.COORDINATOR.name,
+                            recipientAgentId = "TEAM",
+                            messageType = MessageType.COORDINATOR_PLAN.name,
+                            content = buildString {
+                                appendLine("Plan v${initialPlanSnap.versionNumber} · Run $runId")
+                                if (explicitAgent != null) {
+                                    appendLine("Direct Agent Bot Mode: ${explicitAgent.name} (${explicitAgent.role}) · Directory: ${workspace.name}")
+                                } else {
+                                    appendLine("Parallel Agent Sessions · Mode: ${mode.label} · Linux Env: ${linuxMode.label}")
+                                }
+                                if (activeConstraints.isNotEmpty()) {
+                                    appendLine("Active Steering Constraints (${activeConstraints.size}): ${activeConstraints.joinToString(" | ")}")
+                                }
+                                appendLine("Planned ${plannedTasks.size} action(s) in '${workspace.name}':")
+                                plannedTasks.forEachIndexed { idx, task ->
+                                    val deps = if (task.dependencyIdsCsv.isBlank()) "independent" else "depends on ${task.dependencyIdsCsv}"
+                                    appendLine("${idx + 1}. [${task.assignedAgentName}] (${task.priority}) ${task.title} ($deps)")
+                                }
+                            }.trim()
+                        )
+                    )
+                }
 
                 // Safe boundary check right after planning
                 val allTasksById = LinkedHashMap<String, TaskEntity>().apply {
@@ -299,11 +320,11 @@ class OrchestrationEngine(
                 )
                 if (shouldStopAfterPlan) return@launch
 
-                // 3. Execute DAG honoring dependencies, priorities, safe boundaries & concurrency limits
-                val concurrencyLimit = if (mode == OrchestrationMode.SEQUENTIAL || mode == OrchestrationMode.PIPELINE) {
+                // 3. Execute ready tasks concurrently in parallel isolated terminal sessions per agent
+                val concurrencyLimit = if (mode == OrchestrationMode.SEQUENTIAL) {
                     1
                 } else {
-                    maxConcurrency.coerceIn(1, 6)
+                    maxOf(maxConcurrency, plannedTasks.size).coerceIn(2, 6)
                 }
                 val semaphore = Semaphore(concurrencyLimit)
 
@@ -346,7 +367,6 @@ class OrchestrationEngine(
                         break
                     }
 
-                    // Take 1 batch step at a time when steering is active so priority/reroute changes apply cleanly between steps
                     val stepBatch = if (steeringController.getQueuedSteeringForRun(runId, workspace.id).isNotEmpty()) {
                         readyBatch.take(1)
                     } else {
@@ -357,7 +377,7 @@ class OrchestrationEngine(
 
                     coroutineScope {
                         stepBatch.map { task ->
-                            async {
+                            async(Dispatchers.IO) {
                                 semaphore.withPermit {
                                     if (!assignedTaskLocks.add(task.id)) return@withPermit
                                     try {
@@ -402,28 +422,46 @@ class OrchestrationEngine(
                 updateStage(
                     workspaceId = workspace.id,
                     stage = ExecutionLoopStage.FINAL_REPORT,
-                    summary = "${coordinator.name} consolidating verified outcomes...",
+                    summary = "${coordinator.name} selesai memproses respons.",
                     agent = coordinator
                 )
-                repository.updateAgentStatus(coordinator.id, AgentStatus.IDLE.name, "Consolidation complete")
+                repository.updateAgentStatus(coordinator.id, AgentStatus.IDLE.name, "Ready")
 
                 val finalTaskList = allTasksById.values.toList()
                 val latestPlanVer = steeringController.getLatestPlanVersion(workspace.id)?.versionNumber ?: 1
                 val activeConstraintsNow = steeringController.getConstraintsForWorkspace(workspace.id)
 
-                val finalReport = buildString {
-                    appendLine("Consolidated Execution Report (${workspace.name} · Plan v$latestPlanVer)")
-                    appendLine("Completed: ${completedTaskIds.size}/${finalTaskList.size} · Blocked/Cancelled/Pending: ${finalTaskList.size - completedTaskIds.size}")
-                    if (activeConstraintsNow.isNotEmpty()) {
-                        appendLine("Enforced Steering Constraints: ${activeConstraintsNow.joinToString(" | ")}")
+                val finalReport = if (finalTaskList.size == 1 && (
+                        finalTaskList.first().title.startsWith("Execute AI Agent Response", ignoreCase = true) ||
+                            finalTaskList.first().title.startsWith("Run Terminal Command", ignoreCase = true)
+                        )
+                ) {
+                    val onlyTask = finalTaskList.first()
+                    onlyTask.outputSummary.ifBlank {
+                        taskSummaries[onlyTask.id] ?: "Tidak ada respons dari CLI runtime."
                     }
-                    appendLine()
-                    finalTaskList.forEach { task ->
-                        val summary = taskSummaries[task.id] ?: "[${task.status}] ${task.outputSummary.ifBlank { "Not executed or superseded." }}"
-                        appendLine("• [${task.assignedAgentName}] (${task.priority}) ${task.title}: $summary")
-                    }
-                    appendLine()
-                    append("Note: Every action above reflects real observed Tool Broker & SteeringController state. No operation is reported as succeeded when cancelled or denied.")
+                } else {
+                    buildString {
+                        val aiOutputs = finalTaskList
+                            .filter {
+                                (it.title.startsWith("Execute AI Agent Response", ignoreCase = true) ||
+                                    it.title.startsWith("Run Terminal Command", ignoreCase = true)) &&
+                                    it.outputSummary.isNotBlank()
+                            }
+                            .map { "[${it.assignedAgentName}]\n${it.outputSummary}" }
+                        if (aiOutputs.isNotEmpty()) {
+                            appendLine(aiOutputs.joinToString("\n\n"))
+                            appendLine()
+                        }
+                        appendLine("Execution Summary (${workspace.name} · Plan v$latestPlanVer · ${completedTaskIds.size}/${finalTaskList.size} completed):")
+                        if (activeConstraintsNow.isNotEmpty()) {
+                            appendLine("Steering Constraints: ${activeConstraintsNow.joinToString(" | ")}")
+                        }
+                        finalTaskList.forEach { task ->
+                            val summary = taskSummaries[task.id] ?: "[${task.status}] ${task.outputSummary.ifBlank { "Not executed or superseded." }}"
+                            appendLine("• [${task.assignedAgentName}] ${task.title}: $summary")
+                        }
+                    }.trim()
                 }
 
                 repository.insertMessage(
@@ -433,7 +471,7 @@ class OrchestrationEngine(
                         sessionId = sessionId,
                         senderAgentId = coordinator.id,
                         senderLabel = coordinator.name,
-                        senderRole = if (directAgent != null) directAgent.role else AgentRole.COORDINATOR.name,
+                        senderRole = coordinator.role,
                         recipientAgentId = "USER",
                         messageType = MessageType.FINAL_REPORT.name,
                         content = finalReport
@@ -452,23 +490,26 @@ class OrchestrationEngine(
                 )
             } finally {
                 activeJobs.remove(runId)
+                activeRunAgentNames.remove(runId)
+                assignedPrimaryAgentId?.let { busyAgentIds.remove(it) }
                 pauseRequested = false
                 cancelCurrentOpRequested = false
-                isolatedFileLocks.clear()
                 val enabledMcp = runCatching {
                     repository.getEnabledSharedExternalTools().firstOrNull {
                         it.category.contains("MCP", ignoreCase = true) || it.slug.endsWith("-mcp")
                     }?.name
                 }.getOrNull()
+                val remainingNames = activeRunAgentNames.values.distinct().joinToString(", ").ifBlank { "Atlas Coordinator" }
                 _runState.value = OrchestrationRunState(
                     isRunning = activeJobs.isNotEmpty(),
                     isPaused = false,
-                    activeRunId = null,
+                    activeRunId = activeJobs.keys.firstOrNull(),
                     activeWorkspaceId = if (activeJobs.isEmpty()) null else workspace.id,
                     activeSessionId = sessionId,
                     currentStage = ExecutionLoopStage.FINAL_REPORT,
-                    activeSummary = if (activeJobs.isEmpty()) "Idle — ready for next command or steering" else "Running (${activeJobs.size} active)",
+                    activeSummary = if (activeJobs.isEmpty()) "Idle — ready for parallel agent tasks" else "Running (${activeJobs.size} parallel session(s): $remainingNames)",
                     activeJobCount = activeJobs.size,
+                    activeAgentName = remainingNames,
                     connectedMcpToolLabel = enabledMcp,
                     currentPlanVersion = steeringController.getLatestPlanVersion(workspace.id)?.versionNumber ?: 1,
                     queuedSteeringCount = 0
@@ -1173,42 +1214,51 @@ class OrchestrationEngine(
         val agentId = latestTask.assignedAgentId ?: "agent_unknown"
         val agentName = latestTask.assignedAgentName ?: "Worker"
 
-        // File-level isolation lock check so two agents never mutate the same workspace target simultaneously
+        // Select real tool based on task nature
+        val toolCallRequest = chooseToolRequestForTask(workspace, latestTask, goalText)
+        val isDirectAiTask = toolCallRequest.toolId == "runtime.invoke_ai_agent"
+        val isDirectCmdTask = toolCallRequest.toolId == "terminal.execute"
+        val requiresFileWriteLock = toolCallRequest.toolId == "workspace.edit_file" ||
+            toolCallRequest.toolId == "workspace.delete_file"
+
         val lockKey = "${workspace.id}:${latestTask.title.lowercase().take(24)}"
-        val lockOwner = isolatedFileLocks.putIfAbsent(lockKey, agentId)
-        if (lockOwner != null && lockOwner != agentId) {
-            emitLiveSteeringEvent(
-                workspaceId = workspace.id,
-                sessionId = sessionId,
-                title = "File isolation lock active",
-                detail = "Mencegah konflik penulisan simultan: $agentName menunggu isolasi file dari agent $lockOwner."
-            )
-            delay(150)
+        if (requiresFileWriteLock) {
+            val lockOwner = isolatedFileLocks.putIfAbsent(lockKey, agentId)
+            if (lockOwner != null && lockOwner != agentId) {
+                emitLiveSteeringEvent(
+                    workspaceId = workspace.id,
+                    sessionId = sessionId,
+                    title = "File isolation lock active",
+                    detail = "Mencegah konflik penulisan simultan: $agentName menunggu isolasi file dari agent $lockOwner."
+                )
+                delay(120)
+            }
         }
 
         try {
+            busyAgentIds.add(agentId)
             repository.updateAgentStatus(agentId, AgentStatus.RUNNING.name, latestTask.title, latestTask.id)
             val runningTask = latestTask.copy(status = TaskStatus.RUNNING.name, updatedAt = System.currentTimeMillis())
             allTasksById[latestTask.id] = runningTask
             repository.upsertTask(runningTask)
 
-            repository.insertMessage(
-                AgentMessageEntity(
-                    id = "msg_${UUID.randomUUID().toString().take(8)}",
-                    workspaceId = workspace.id,
-                    sessionId = sessionId,
-                    taskId = latestTask.id,
-                    senderAgentId = agentId,
-                    senderLabel = agentName,
-                    senderRole = "WORKER",
-                    recipientAgentId = "COORDINATOR",
-                    messageType = MessageType.TASK_ASSIGNMENT.name,
-                    content = "Started task (${latestTask.priority}): ${latestTask.title}"
+            if ((!isDirectAiTask && !isDirectCmdTask) || allTasksById.size > 1) {
+                repository.insertMessage(
+                    AgentMessageEntity(
+                        id = "msg_${UUID.randomUUID().toString().take(8)}",
+                        workspaceId = workspace.id,
+                        sessionId = sessionId,
+                        taskId = latestTask.id,
+                        senderAgentId = agentId,
+                        senderLabel = agentName,
+                        senderRole = "WORKER",
+                        recipientAgentId = "COORDINATOR",
+                        messageType = MessageType.TASK_ASSIGNMENT.name,
+                        content = "Started in isolated terminal session (${latestTask.priority}): ${latestTask.title}"
+                    )
                 )
-            )
+            }
 
-            // Select real tool based on task nature
-            val toolCallRequest = chooseToolRequestForTask(workspace, latestTask, goalText)
             val matchedMcpName = activeMcpTools.firstOrNull { (_, slug) ->
                 toolCallRequest.toolId.contains(slug, ignoreCase = true) ||
                     toolCallRequest.arguments.values.any { it.contains(slug, ignoreCase = true) } ||
@@ -1218,41 +1268,36 @@ class OrchestrationEngine(
             _runState.value = _runState.value.copy(
                 currentStage = ExecutionLoopStage.TOOL_SELECTION,
                 activeAgentId = agentId,
-                activeAgentName = agentName,
+                activeAgentName = activeRunAgentNames.values.distinct().joinToString(", ").ifBlank { agentName },
                 activeToolId = toolCallRequest.toolId,
                 connectedMcpToolLabel = matchedMcpName,
-                activeSummary = "$agentName selecting verified tool (${toolCallRequest.toolId}) for ${latestTask.title}"
+                activeSummary = "$agentName running ${toolCallRequest.toolId} in dedicated terminal session"
             )
 
-            // Responsive step pacing window so live UI status & steering controls can interact smoothly
-            for (tick in 1..4) {
-                if (cancelCurrentOpRequested) {
-                    cancelCurrentOpRequested = false
-                    val cancelledTask = runningTask.copy(
-                        status = TaskStatus.CANCELLED.name,
-                        outputSummary = "Operation cancelled safely at pre-execution boundary.",
-                        updatedAt = System.currentTimeMillis()
-                    )
-                    allTasksById[latestTask.id] = cancelledTask
-                    repository.upsertTask(cancelledTask)
-                    repository.updateAgentStatus(agentId, AgentStatus.IDLE.name, "Operation cancelled", null)
-                    taskSummaries[latestTask.id] = "[Cancelled] Operation cancelled by user before tool mutation."
-                    emitLiveSteeringEvent(
-                        workspaceId = workspace.id,
-                        sessionId = sessionId,
-                        title = "Current operation cancelled",
-                        detail = "Task '${latestTask.title}' dibatalkan secara aman sebelum memodifikasi file."
-                    )
-                    return false
-                }
-                delay(60)
+            if (cancelCurrentOpRequested) {
+                cancelCurrentOpRequested = false
+                val cancelledTask = runningTask.copy(
+                    status = TaskStatus.CANCELLED.name,
+                    outputSummary = "Operation cancelled safely at pre-execution boundary.",
+                    updatedAt = System.currentTimeMillis()
+                )
+                allTasksById[latestTask.id] = cancelledTask
+                repository.upsertTask(cancelledTask)
+                repository.updateAgentStatus(agentId, AgentStatus.IDLE.name, "Operation cancelled", null)
+                taskSummaries[latestTask.id] = "[Cancelled] Operation cancelled by user before tool mutation."
+                emitLiveSteeringEvent(
+                    workspaceId = workspace.id,
+                    sessionId = sessionId,
+                    title = "Current operation cancelled",
+                    detail = "Task '${latestTask.title}' dibatalkan secara aman sebelum memodifikasi file."
+                )
+                return false
             }
 
-            // Enter atomic operation section (file/tool boundary protected against mid-write corruption)
             _runState.value = _runState.value.copy(
                 currentStage = ExecutionLoopStage.TOOL_BROKER,
-                isInAtomicOperation = true,
-                activeSummary = "Dispatching ${toolCallRequest.toolId} via Tool Broker"
+                isInAtomicOperation = requiresFileWriteLock,
+                activeSummary = "Dispatching ${toolCallRequest.toolId} on $agentName terminal session"
             )
 
             val result = toolBroker.submitToolCall(
@@ -1263,15 +1308,12 @@ class OrchestrationEngine(
                 linuxMode = linuxMode
             )
 
-            // Exit atomic operation section
             _runState.value = _runState.value.copy(
                 currentStage = ExecutionLoopStage.OBSERVATION,
                 isInAtomicOperation = false,
                 waitingForSafeBoundaryNote = null,
-                activeSummary = "Observed ${result.status.label} from ${result.toolId}"
+                activeSummary = "Observed ${result.status.label} from $agentName (${result.toolId})"
             )
-
-            delay(120)
 
             _runState.value = _runState.value.copy(
                 currentStage = ExecutionLoopStage.VERIFICATION,
@@ -1303,37 +1345,60 @@ class OrchestrationEngine(
                 else -> AgentStatus.IDLE
             }
 
-            repository.updateAgentStatus(agentId, agentStatus.name, result.humanReadableSummary.take(80), null)
+            val termSessionLabel = result.structuredOutput["terminalSessionId"]?.takeIf { it.isNotBlank() }
+            val formattedOutput = if (isDirectCmdTask) {
+                val out = result.structuredOutput["stdout"].orEmpty().trim()
+                val err = result.structuredOutput["stderr"].orEmpty().trim()
+                buildString {
+                    if (termSessionLabel != null) appendLine("[Sesi Terminal: $termSessionLabel]")
+                    if (out.isNotBlank()) appendLine(out)
+                    if (err.isNotBlank()) appendLine(err)
+                    if (out.isBlank() && err.isBlank()) appendLine(result.humanReadableSummary)
+                }.trim()
+            } else {
+                result.humanReadableSummary
+            }
+
+            repository.updateAgentStatus(agentId, agentStatus.name, formattedOutput.take(80), null)
             val completedEntity = runningTask.copy(
                 status = finalStatus.name,
-                outputSummary = result.humanReadableSummary,
+                outputSummary = formattedOutput,
                 reviewStatus = if (latestTask.title.contains("Review", ignoreCase = true) && finalStatus == TaskStatus.COMPLETED) "APPROVED" else latestTask.reviewStatus,
-                errorMessage = if (finalStatus == TaskStatus.FAILED || finalStatus == TaskStatus.BLOCKED) result.humanReadableSummary else null,
+                errorMessage = if (finalStatus == TaskStatus.FAILED || finalStatus == TaskStatus.BLOCKED) formattedOutput else null,
                 updatedAt = System.currentTimeMillis()
             )
             allTasksById[latestTask.id] = completedEntity
             repository.upsertTask(completedEntity)
 
-            taskSummaries[latestTask.id] = "[${finalStatus.label}] ${result.humanReadableSummary}"
+            taskSummaries[latestTask.id] = if (isDirectAiTask || isDirectCmdTask) {
+                formattedOutput
+            } else {
+                "[${finalStatus.label}] $formattedOutput"
+            }
 
-            repository.insertMessage(
-                AgentMessageEntity(
-                    id = "msg_${UUID.randomUUID().toString().take(8)}",
-                    workspaceId = workspace.id,
-                    sessionId = sessionId,
-                    taskId = latestTask.id,
-                    senderAgentId = agentId,
-                    senderLabel = agentName,
-                    senderRole = "WORKER",
-                    recipientAgentId = "COORDINATOR",
-                    messageType = MessageType.TOOL_RESULT.name,
-                    content = "${result.toolId} -> ${result.status.label}\n${result.humanReadableSummary}\nVerification: ${result.verificationResult.summary}"
+            if ((!isDirectAiTask && !isDirectCmdTask) || allTasksById.size > 1) {
+                repository.insertMessage(
+                    AgentMessageEntity(
+                        id = "msg_${UUID.randomUUID().toString().take(8)}",
+                        workspaceId = workspace.id,
+                        sessionId = sessionId,
+                        taskId = latestTask.id,
+                        senderAgentId = agentId,
+                        senderLabel = agentName,
+                        senderRole = "WORKER",
+                        recipientAgentId = "COORDINATOR",
+                        messageType = MessageType.TOOL_RESULT.name,
+                        content = "${result.toolId}${if (termSessionLabel != null) " [$termSessionLabel]" else ""} -> ${result.status.label}\n$formattedOutput\nVerification: ${result.verificationResult.summary}"
+                    )
                 )
-            )
+            }
 
             return finalStatus == TaskStatus.COMPLETED
         } finally {
-            isolatedFileLocks.remove(lockKey)
+            busyAgentIds.remove(agentId)
+            if (requiresFileWriteLock) {
+                isolatedFileLocks.remove(lockKey)
+            }
         }
     }
 
@@ -1389,43 +1454,104 @@ class OrchestrationEngine(
         tester: AgentEntity?,
         externalToolSlugs: List<String> = emptyList()
     ): List<TaskEntity> {
-        val lower = goalText.lowercase()
+        val trimmed = goalText.trim()
+        val lower = trimmed.lowercase()
         val tasks = mutableListOf<TaskEntity>()
+        val squadRoster = listOfNotNull(coordinator, developer, reviewer, tester).distinctBy { it.id }.ifEmpty { listOf(coordinator) }
 
-        // Independent Task 1: Inspect workspace files (always safe Tier 0 read-only)
-        val t1Id = "tsk_${UUID.randomUUID().toString().take(6)}"
+        // 1. Direct Shell / Terminal Command syntax in Chat: `$ <cmd>`, `cmd: <cmd>`, `run: <cmd>`, or multiple parallel commands separated by `||`
+        val isDirectTerminalPrefix = trimmed.startsWith("$ ") ||
+            lower.startsWith("cmd:") ||
+            lower.startsWith("run:") ||
+            lower.startsWith("terminal:")
+        if (isDirectTerminalPrefix) {
+            val rawCmdBody = when {
+                trimmed.startsWith("$ ") -> trimmed.removePrefix("$ ").trim()
+                lower.startsWith("cmd:") -> trimmed.substringAfter(":").trim()
+                lower.startsWith("run:") -> trimmed.substringAfter(":").trim()
+                else -> trimmed.substringAfter(":").trim()
+            }
+            val parallelCommands = rawCmdBody.split("||", ";").map { it.trim() }.filter { it.isNotBlank() }
+            parallelCommands.forEachIndexed { idx, singleCmd ->
+                val assignedAgent = squadRoster[idx % squadRoster.size]
+                tasks.add(
+                    TaskEntity(
+                        id = "tsk_${UUID.randomUUID().toString().take(6)}",
+                        workspaceId = workspace.id,
+                        teamId = teamId,
+                        title = "Run Terminal Command [$singleCmd]",
+                        description = singleCmd,
+                        priority = TaskPriority.HIGH.name,
+                        assignedAgentId = assignedAgent.id,
+                        assignedAgentName = assignedAgent.name,
+                        dependencyIdsCsv = "", // Zero dependency — runs immediately in its own terminal session!
+                        status = TaskStatus.ASSIGNED.name
+                    )
+                )
+            }
+            if (tasks.isNotEmpty()) return tasks
+        }
+
+        // 2. Parallel Multi-Agent Prompt syntax: if user separates sub-goals with `||` or asks for parallel squad execution
+        if (trimmed.contains("||") && squadRoster.size > 1) {
+            val subGoals = trimmed.split("||").map { it.trim() }.filter { it.isNotBlank() }
+            if (subGoals.size > 1) {
+                subGoals.forEachIndexed { idx, subGoal ->
+                    val assignedAgent = squadRoster[idx % squadRoster.size]
+                    tasks.add(
+                        TaskEntity(
+                            id = "tsk_${UUID.randomUUID().toString().take(6)}",
+                            workspaceId = workspace.id,
+                            teamId = teamId,
+                            title = "Execute AI Agent Response [${assignedAgent.runtimeId}]",
+                            description = subGoal,
+                            priority = TaskPriority.HIGH.name,
+                            assignedAgentId = assignedAgent.id,
+                            assignedAgentName = assignedAgent.name,
+                            dependencyIdsCsv = "", // Parallel independent terminal sessions
+                            status = TaskStatus.ASSIGNED.name
+                        )
+                    )
+                }
+                return tasks
+            }
+        }
+
+        // 3. Primary Real AI CLI Execution Task (`agy -p` / `opencode run`) in dedicated terminal session
+        val tAiId = "tsk_${UUID.randomUUID().toString().take(6)}"
         tasks.add(
             TaskEntity(
-                id = t1Id,
+                id = tAiId,
                 workspaceId = workspace.id,
                 teamId = teamId,
-                title = "Inspect workspace structure",
-                description = "List files inside approved workspace root '${workspace.name}' to establish real project context.",
+                title = "Execute AI Agent Response [${coordinator.runtimeId}]",
+                description = goalText,
                 priority = TaskPriority.HIGH.name,
-                assignedAgentId = developer.id,
-                assignedAgentName = developer.name,
+                assignedAgentId = coordinator.id,
+                assignedAgentName = coordinator.name,
+                dependencyIdsCsv = "",
                 status = TaskStatus.ASSIGNED.name
             )
         )
 
-        // Independent Task 2: Probe live runtime & device capabilities (runs in parallel in Hybrid/Parallel modes!)
-        val t2Id = "tsk_${UUID.randomUUID().toString().take(6)}"
-        tasks.add(
-            TaskEntity(
-                id = t2Id,
-                workspaceId = workspace.id,
-                teamId = teamId,
-                title = "Verify runtime & bridge capabilities",
-                description = "Check real Termux bridge reachability, Accessibility state, and device capabilities.",
-                priority = TaskPriority.NORMAL.name,
-                assignedAgentId = (tester ?: coordinator).id,
-                assignedAgentName = (tester ?: coordinator).name,
-                status = TaskStatus.ASSIGNED.name
+        if (lower.contains("list file") || lower.contains("daftar file") || lower.contains("struktur file")) {
+            val tFilesId = "tsk_${UUID.randomUUID().toString().take(6)}"
+            tasks.add(
+                TaskEntity(
+                    id = tFilesId,
+                    workspaceId = workspace.id,
+                    teamId = teamId,
+                    title = "Inspect workspace structure",
+                    description = "List files inside approved workspace root '${workspace.name}'.",
+                    priority = TaskPriority.NORMAL.name,
+                    assignedAgentId = developer.id,
+                    assignedAgentName = developer.name,
+                    dependencyIdsCsv = "", // Runs in parallel with AI task
+                    status = TaskStatus.ASSIGNED.name
+                )
             )
-        )
+        }
 
-        // Conditional Device / Calculator / Screenshot / Git / Review tasks
-        var lastPrimaryId = t1Id
         if (lower.contains("calculator") || lower.contains("open app")) {
             val tAppId = "tsk_${UUID.randomUUID().toString().take(6)}"
             tasks.add(
@@ -1438,14 +1564,13 @@ class OrchestrationEngine(
                     priority = TaskPriority.HIGH.name,
                     assignedAgentId = developer.id,
                     assignedAgentName = developer.name,
-                    dependencyIdsCsv = t2Id,
-                    status = TaskStatus.PENDING.name
+                    dependencyIdsCsv = "",
+                    status = TaskStatus.ASSIGNED.name
                 )
             )
-            lastPrimaryId = tAppId
         }
 
-        if (lower.contains("screenshot") || lower.contains("screen") || lower.contains("show me")) {
+        if (lower.contains("screenshot") || lower.contains("capture screen")) {
             val tCapId = "tsk_${UUID.randomUUID().toString().take(6)}"
             tasks.add(
                 TaskEntity(
@@ -1457,14 +1582,13 @@ class OrchestrationEngine(
                     priority = TaskPriority.HIGH.name,
                     assignedAgentId = (tester ?: coordinator).id,
                     assignedAgentName = (tester ?: coordinator).name,
-                    dependencyIdsCsv = lastPrimaryId,
-                    status = TaskStatus.PENDING.name
+                    dependencyIdsCsv = "",
+                    status = TaskStatus.ASSIGNED.name
                 )
             )
-            lastPrimaryId = tCapId
         }
 
-        if (lower.contains("git") || lower.contains("diff") || lower.contains("branch") || lower.contains("commit")) {
+        if (lower.contains("git status") || lower.contains("git diff") || lower.contains("git branch") || lower.contains("git commit")) {
             val tGitId = "tsk_${UUID.randomUUID().toString().take(6)}"
             tasks.add(
                 TaskEntity(
@@ -1476,11 +1600,10 @@ class OrchestrationEngine(
                     priority = TaskPriority.NORMAL.name,
                     assignedAgentId = developer.id,
                     assignedAgentName = developer.name,
-                    dependencyIdsCsv = t1Id,
-                    status = TaskStatus.PENDING.name
+                    dependencyIdsCsv = "", // Independent terminal session
+                    status = TaskStatus.ASSIGNED.name
                 )
             )
-            lastPrimaryId = tGitId
         }
 
         // Agent self-download shared skill if goal includes an HTTPS URL with skill/download intent
@@ -1497,28 +1620,10 @@ class OrchestrationEngine(
                     priority = TaskPriority.HIGH.name,
                     assignedAgentId = developer.id,
                     assignedAgentName = developer.name,
-                    dependencyIdsCsv = t1Id,
-                    status = TaskStatus.PENDING.name
+                    dependencyIdsCsv = "",
+                    status = TaskStatus.ASSIGNED.name
                 )
             )
-            lastPrimaryId = tDlId
-        } else if (lower.contains("skill")) {
-            val tSkillsId = "tsk_${UUID.randomUUID().toString().take(6)}"
-            tasks.add(
-                TaskEntity(
-                    id = tSkillsId,
-                    workspaceId = workspace.id,
-                    teamId = teamId,
-                    title = "Load shared agent skills",
-                    description = "Inspect all enabled shared skills available across teams.",
-                    priority = TaskPriority.NORMAL.name,
-                    assignedAgentId = coordinator.id,
-                    assignedAgentName = coordinator.name,
-                    dependencyIdsCsv = t1Id,
-                    status = TaskStatus.PENDING.name
-                )
-            )
-            lastPrimaryId = tSkillsId
         }
 
         if (lower.contains("adb") || lower.contains("shizuku")) {
@@ -1533,11 +1638,10 @@ class OrchestrationEngine(
                     priority = TaskPriority.NORMAL.name,
                     assignedAgentId = (tester ?: developer).id,
                     assignedAgentName = (tester ?: developer).name,
-                    dependencyIdsCsv = t2Id,
-                    status = TaskStatus.PENDING.name
+                    dependencyIdsCsv = "",
+                    status = TaskStatus.ASSIGNED.name
                 )
             )
-            lastPrimaryId = tAdbId
         }
 
         // Match install/download intent for external CLI tools / MCP servers
@@ -1564,11 +1668,10 @@ class OrchestrationEngine(
                     priority = TaskPriority.HIGH.name,
                     assignedAgentId = developer.id,
                     assignedAgentName = developer.name,
-                    dependencyIdsCsv = "$t1Id,$t2Id",
-                    status = TaskStatus.PENDING.name
+                    dependencyIdsCsv = "",
+                    status = TaskStatus.ASSIGNED.name
                 )
             )
-            lastPrimaryId = tInstId
         } else if (matchedExternalSlug != null) {
             val tExtId = "tsk_${UUID.randomUUID().toString().take(6)}"
             tasks.add(
@@ -1581,45 +1684,8 @@ class OrchestrationEngine(
                     priority = TaskPriority.HIGH.name,
                     assignedAgentId = developer.id,
                     assignedAgentName = developer.name,
-                    dependencyIdsCsv = "$t1Id,$t2Id",
-                    status = TaskStatus.PENDING.name
-                )
-            )
-            lastPrimaryId = tExtId
-        } else if (lower.contains("tool") || lower.contains("cli") || lower.contains("mcp")) {
-            val tExtListId = "tsk_${UUID.randomUUID().toString().take(6)}"
-            tasks.add(
-                TaskEntity(
-                    id = tExtListId,
-                    workspaceId = workspace.id,
-                    teamId = teamId,
-                    title = "List registered external CLI & MCP tools",
-                    description = "Inspect all external CLI and MCP tools shared across agents.",
-                    priority = TaskPriority.NORMAL.name,
-                    assignedAgentId = coordinator.id,
-                    assignedAgentName = coordinator.name,
-                    dependencyIdsCsv = t1Id,
-                    status = TaskStatus.PENDING.name
-                )
-            )
-            lastPrimaryId = tExtListId
-        }
-
-        // Dependent Reviewer verification task
-        if (reviewer != null) {
-            val tRevId = "tsk_${UUID.randomUUID().toString().take(6)}"
-            tasks.add(
-                TaskEntity(
-                    id = tRevId,
-                    workspaceId = workspace.id,
-                    teamId = teamId,
-                    title = "Review workspace & safety constraints",
-                    description = "Verify battery state, active steering constraints, and review collected observations before consolidation.",
-                    priority = TaskPriority.NORMAL.name,
-                    assignedAgentId = reviewer.id,
-                    assignedAgentName = reviewer.name,
-                    dependencyIdsCsv = "$lastPrimaryId,$t2Id",
-                    status = TaskStatus.PENDING.name
+                    dependencyIdsCsv = "",
+                    status = TaskStatus.ASSIGNED.name
                 )
             )
         }
@@ -1647,7 +1713,37 @@ class OrchestrationEngine(
     ): ToolCallRequest {
         val lowerTitle = task.title.lowercase()
         val (toolId, args, scopeLabel) = when {
-            lowerTitle.contains("workspace structure") || lowerTitle.contains("rollback") || lowerTitle.contains("priority focus") || lowerTitle.contains("rerouted approach") || lowerTitle.contains("steered:") || lowerTitle.contains("handoff task") ->
+            lowerTitle.startsWith("run terminal command [") -> {
+                val rawCmd = task.description.ifBlank {
+                    task.title.substringAfter("[").substringBeforeLast("]").trim()
+                }
+                val argList = rawCmd.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+                val cleanAgentSlug = (task.assignedAgentId ?: "agent").lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').take(12)
+                val termSessionId = "term_${cleanAgentSlug}_${task.id.takeLast(5)}"
+                Triple(
+                    "terminal.execute",
+                    mapOf(
+                        "args" to argList.joinToString("\u001F"),
+                        "cwd" to workspace.rootPath,
+                        "terminalSessionId" to termSessionId
+                    ),
+                    "${workspace.rootPath} :: $rawCmd"
+                )
+            }
+            lowerTitle.startsWith("execute ai agent response") -> {
+                val runtimeId = task.title.substringAfter("[", "").substringBefore("]", "").ifBlank { "rt_antigravity_cli" }
+                val effectivePrompt = task.description.ifBlank { goalText }
+                Triple(
+                    "runtime.invoke_ai_agent",
+                    mapOf(
+                        "prompt" to effectivePrompt,
+                        "runtimeId" to runtimeId,
+                        "agentRole" to (task.assignedAgentName ?: "Coordinator")
+                    ),
+                    workspace.rootPath
+                )
+            }
+            lowerTitle.contains("workspace structure") || lowerTitle.contains("rollback") ->
                 Triple("workspace.list_files", emptyMap(), workspace.rootPath)
             lowerTitle.contains("runtime & bridge") ->
                 Triple("device.get_runtime_capabilities", emptyMap(), "Local Device & Loopback Bridge")
@@ -1685,8 +1781,18 @@ class OrchestrationEngine(
             }
             lowerTitle.contains("registered external cli") ->
                 Triple("tools.list_external", emptyMap(), "Shared External CLI & MCP Registry")
-            else ->
-                Triple("device.get_battery_status", emptyMap(), "Android Power Telemetry")
+            else -> {
+                val effectivePrompt = task.description.ifBlank { "$goalText (${task.title})" }
+                Triple(
+                    "runtime.invoke_ai_agent",
+                    mapOf(
+                        "prompt" to effectivePrompt,
+                        "runtimeId" to "rt_antigravity_cli",
+                        "agentRole" to (task.assignedAgentName ?: "Coordinator")
+                    ),
+                    workspace.rootPath
+                )
+            }
         }
 
         return ToolCallRequest(
@@ -1708,6 +1814,8 @@ class OrchestrationEngine(
         cancelCurrentOpRequested = false
         activeJobs.values.forEach { it.cancel() }
         activeJobs.clear()
+        activeRunAgentNames.clear()
+        busyAgentIds.clear()
         assignedTaskLocks.clear()
         isolatedFileLocks.clear()
         toolBroker.resetTaskBudgets()

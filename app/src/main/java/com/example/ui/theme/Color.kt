@@ -27,7 +27,7 @@ val SteelContainerDark = Color(0xFF23272F)
 val SteelOnContainerDark = Color(0xFFE1E5EC)
 
 val ObsidianText = Color(0xFFF3F4F6)
-val ObsidianMuted = Color(0xFF8B929E)
+val ObsidianMuted = Color(0xFFA3ABB8)
 
 // Restrained Functional Semantics (Dark)
 val TactileSuccessDark = Color(0xFF5BB98B)
@@ -56,7 +56,7 @@ val SteelContainerLight = Color(0xFFDCE1EA)
 val SteelOnContainerLight = Color(0xFF171C24)
 
 val AlabasterText = Color(0xFF101318)
-val AlabasterMuted = Color(0xFF4C5462)
+val AlabasterMuted = Color(0xFF434B59)
 
 // Restrained Functional Semantics (Light)
 val TactileSuccessLight = Color(0xFF237A52)

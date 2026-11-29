@@ -105,13 +105,17 @@ fun ActivityScreen(
         "Device"
     )
 
+    val listContentPadding = PaddingValues(
+        start = NexaSpacing.md,
+        end = NexaSpacing.md,
+        top = NexaSpacing.md,
+        bottom = contentPadding.calculateBottomPadding()
+    )
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(
-                top = contentPadding.calculateTopPadding(),
-                bottom = contentPadding.calculateBottomPadding()
-            )
+            .padding(top = contentPadding.calculateTopPadding())
     ) {
         Column(
             modifier = Modifier
@@ -144,9 +148,13 @@ fun ActivityScreen(
             0 -> ApprovalsTab(
                 pendingApprovals = pendingApprovals,
                 historyApprovals = allApprovals.filter { it.status != "PENDING" },
-                onResolve = onResolveApproval
+                onResolve = onResolveApproval,
+                listContentPadding = listContentPadding
             )
-            1 -> ToolTimelineTab(events = recentEvents)
+            1 -> ToolTimelineTab(
+                events = recentEvents,
+                listContentPadding = listContentPadding
+            )
             2 -> LiveDeviceViewTab(
                 captureState = captureState,
                 accessibilityState = accessibilityState,
@@ -154,7 +162,8 @@ fun ActivityScreen(
                 onMediaProjectionResult = onMediaProjectionResult,
                 onStopCapture = onStopCapture,
                 onDeleteScreenshot = onDeleteScreenshot,
-                onInspectAccessibilityTree = onInspectAccessibilityTree
+                onInspectAccessibilityTree = onInspectAccessibilityTree,
+                listContentPadding = listContentPadding
             )
         }
     }
@@ -164,12 +173,13 @@ fun ActivityScreen(
 private fun ApprovalsTab(
     pendingApprovals: List<ApprovalRequestEntity>,
     historyApprovals: List<ApprovalRequestEntity>,
-    onResolve: (ApprovalRequestEntity, ApprovalDecision) -> Unit
+    onResolve: (ApprovalRequestEntity, ApprovalDecision) -> Unit,
+    listContentPadding: PaddingValues
 ) {
     val nexaColors = LocalNexaColors.current
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(NexaSpacing.md),
+        contentPadding = listContentPadding,
         verticalArrangement = Arrangement.spacedBy(NexaSpacing.lg)
     ) {
         if (pendingApprovals.isEmpty()) {
@@ -358,11 +368,14 @@ private fun ApprovalsTab(
 }
 
 @Composable
-private fun ToolTimelineTab(events: List<ExecutionEventEntity>) {
+private fun ToolTimelineTab(
+    events: List<ExecutionEventEntity>,
+    listContentPadding: PaddingValues
+) {
     val nexaColors = LocalNexaColors.current
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(NexaSpacing.md),
+        contentPadding = listContentPadding,
         verticalArrangement = Arrangement.spacedBy(NexaSpacing.xs)
     ) {
         if (events.isEmpty()) {
@@ -443,7 +456,8 @@ private fun LiveDeviceViewTab(
     onMediaProjectionResult: (Int, Intent?) -> Unit,
     onStopCapture: () -> Unit,
     onDeleteScreenshot: () -> Unit,
-    onInspectAccessibilityTree: () -> Unit
+    onInspectAccessibilityTree: () -> Unit,
+    listContentPadding: PaddingValues
 ) {
     val context = LocalContext.current
     val nexaColors = LocalNexaColors.current
@@ -458,7 +472,7 @@ private fun LiveDeviceViewTab(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(NexaSpacing.md),
+        contentPadding = listContentPadding,
         verticalArrangement = Arrangement.spacedBy(NexaSpacing.md)
     ) {
         // Dark Viewfinder Viewport Card with Floating Glass Overlay Controls

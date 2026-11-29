@@ -8,12 +8,23 @@
     <string name="notification_channel_orchestration">Agent Orchestration</string>
     <string name="notification_channel_orchestration_desc">Status updates for active multi-agent tasks and pending approvals.</string>
     <string name="nav_home">Home</string>
-    <string name="nav_workspaces">Workspaces</string>
-    <string name="nav_teams">AI Teams</string>
+    <string name="nav_workspaces">Projects</string>
+    <string name="nav_teams">Teams</string>
     <string name="nav_activity">Activity</string>
-    <string name="nav_settings">Settings</string>
+    <string name="nav_settings">Access</string>
     <string name="action_stop_all">Stop All</string>
     <string name="action_approve_once">Approve Once</string>
     <string name="action_approve_task">Approve for Task</string>
     <string name="action_deny">Deny</string>
+    <string name="action_open_chat">Open Agent Chat</string>
+    <string name="action_mcp_setup">MCP Tools</string>
+    <string name="action_probe_bridge">Probe Bridge</string>
+    <string name="action_setup_bridge">Setup Bridge</string>
+    <string name="action_usage_guide">Usage Guide</string>
+    <string name="bridge_online_title">Termux Bridge Connected</string>
+    <string name="bridge_offline_title">Termux Bridge Offline</string>
+    <string name="bridge_offline_cause">Loopback daemon on 127.0.0.1 is not running. Start or probe the bridge to enable CLI tools.</string>
+    <string name="agents_zero_ready_cause">No CLI runtimes detected yet. You can still open Agent Chat or configure the Termux bridge.</string>
+    <string name="max_concurrent_agents_label">Max Concurrent Agents</string>
+    <string name="compatibility_matrix_title">Compatibility &amp; Feasibility Matrix</string>
 </resources>

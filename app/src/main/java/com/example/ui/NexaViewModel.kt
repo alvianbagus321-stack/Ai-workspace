@@ -72,6 +72,7 @@ import com.example.orchestration.SteeringType
 import com.example.orchestration.StopAllReport
 import com.example.orchestration.WorkspaceCheckpointSnapshot
 import com.example.ui.screens.McpServerTemplate
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -88,6 +89,9 @@ data class ConsoleCommandRecord(
     val command: String,
     val cwd: String,
     val result: BridgeExecResult,
+    val terminalSessionId: String = "",
+    val agentName: String = "Command Console",
+    val isRunning: Boolean = false,
     val timestamp: Long = System.currentTimeMillis()
 )
 
@@ -330,6 +334,18 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
             val port = settings.value.bridgePort
             val health = termuxBridgeClient.probeHealth(port)
             _bridgeHealth.value = health
+
+            if (health.connected && settings.value.linuxEnvironmentMode == LinuxEnvironmentMode.TERMUX_NATIVE) {
+                val hasDebian = health.installedDistros.any { it.equals("debian", ignoreCase = true) }
+                val hasUbuntu = health.installedDistros.any { it.equals("ubuntu", ignoreCase = true) }
+                val usesProotBinary = health.agy.distro in setOf("debian", "ubuntu") ||
+                    health.opencode.distro in setOf("debian", "ubuntu")
+                if (hasDebian && (usesProotBinary || !health.agy.installed || !health.opencode.installed)) {
+                    preferences.setLinuxEnvironmentMode(LinuxEnvironmentMode.PROOT_DEBIAN)
+                } else if (hasUbuntu && usesProotBinary) {
+                    preferences.setLinuxEnvironmentMode(LinuxEnvironmentMode.PROOT_UBUNTU)
+                }
+            }
 
             // Update persisted runtime records honestly from live probe
             val agyDiag = antigravityAdapter.evaluateFromBridge(health)
@@ -860,21 +876,42 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
     fun runConsoleCommand(workspace: WorkspaceEntity, rawCommand: String) {
         val args = rawCommand.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
         if (args.isEmpty()) return
-        viewModelScope.launch {
+        val tcId = "tc_cmd_${UUID.randomUUID().toString().take(6)}"
+        val sessionId = "term_console_${UUID.randomUUID().toString().take(8)}"
+        val pendingRecord = ConsoleCommandRecord(
+            id = tcId,
+            command = args.joinToString(" "),
+            cwd = workspace.rootPath,
+            terminalSessionId = sessionId,
+            agentName = "Command Console",
+            isRunning = true,
+            result = BridgeExecResult(
+                success = true,
+                exitCode = 0,
+                stdout = "Running in isolated session [$sessionId]...",
+                stderr = "",
+                durationMs = 0L,
+                terminalSessionId = sessionId
+            )
+        )
+        _consoleHistory.value = listOf(pendingRecord) + _consoleHistory.value.take(30)
+
+        viewModelScope.launch(Dispatchers.IO) {
             val cfg = settings.value
             val result = toolBroker.submitToolCall(
                 request = ToolCallRequest(
-                    toolCallId = "tc_cmd_${UUID.randomUUID().toString().take(6)}",
+                    toolCallId = tcId,
                     agentId = "console_user",
                     agentName = "Command Console",
                     workspaceId = workspace.id,
                     toolId = "terminal.execute",
                     arguments = mapOf(
                         "args" to args.joinToString("\u001F"),
-                        "cwd" to workspace.rootPath
+                        "cwd" to workspace.rootPath,
+                        "terminalSessionId" to sessionId
                     ),
                     requestedScope = "${workspace.rootPath} :: ${args.joinToString(" ")}",
-                    reason = "Execute command `${args.joinToString(" ")}`"
+                    reason = "Execute command `${args.joinToString(" ")}` in session $sessionId"
                 ),
                 workspaceRootPath = workspace.rootPath,
                 activeAccessMode = cfg.deviceAccessMode,
@@ -882,10 +919,14 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
                 linuxMode = cfg.linuxEnvironmentMode
             )
 
-            val record = ConsoleCommandRecord(
+            val finalSessionId = result.structuredOutput["terminalSessionId"].orEmpty().ifBlank { sessionId }
+            val completedRecord = ConsoleCommandRecord(
                 id = result.toolCallId,
                 command = args.joinToString(" "),
                 cwd = workspace.rootPath,
+                terminalSessionId = finalSessionId,
+                agentName = "Command Console",
+                isRunning = false,
                 result = BridgeExecResult(
                     success = result.status.name == "SUCCEEDED",
                     exitCode = result.exitCode ?: -1,
@@ -893,10 +934,13 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
                     stderr = result.structuredOutput["stderr"].orEmpty().ifBlank {
                         if (result.status.name != "SUCCEEDED") result.humanReadableSummary else ""
                     },
-                    durationMs = result.durationMs
+                    durationMs = result.durationMs,
+                    terminalSessionId = finalSessionId
                 )
             )
-            _consoleHistory.value = listOf(record) + _consoleHistory.value.take(30)
+            _consoleHistory.value = _consoleHistory.value.map { existing ->
+                if (existing.id == tcId) completedRecord else existing
+            }
             if (result.status.name == "PENDING_APPROVAL") {
                 _toastBanner.value = "Command queued in Approval Center (${result.structuredOutput["riskTier"]})."
             }

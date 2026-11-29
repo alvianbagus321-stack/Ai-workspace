@@ -5,17 +5,19 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
-import com.example.core.security.WorkspacePathGuard
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 import java.util.UUID
 
-enum class AttachmentKind(val label: String) {
-    FILE("File"),
-    PHOTO("Photo"),
-    VIDEO("Video"),
-    FOLDER("Folder"),
-    WORKSPACE_FILE("Workspace"),
-    RECENT("Recent")
+enum class AttachmentKind(val label: String, val defaultBadge: String) {
+    FILE("File (SAF)", "FILE"),
+    PHOTO("Photo", "IMAGE"),
+    VIDEO("Video", "VIDEO"),
+    FOLDER("Folder (SAF)", "DIR"),
+    WORKSPACE_FILE("Workspace File", "PROJECT"),
+    RECENT("Recent File", "FILE")
 }
 
 data class ChatAttachmentItem(
@@ -25,269 +27,272 @@ data class ChatAttachmentItem(
     val mimeType: String,
     val sizeBytes: Long,
     val kind: AttachmentKind,
-    val workspaceRelativePath: String? = null,
-    val isBinary: Boolean = false,
-    val textPreview: String? = null,
-    val childEntriesSummary: String? = null
+    val textSnippet: String? = null,
+    val childSummary: String? = null,
+    val addedAt: Long = System.currentTimeMillis()
 ) {
-    val formattedSize: String
-        get() = when {
-            sizeBytes <= 0L -> kind.label
-            sizeBytes < 1024L -> "${sizeBytes} B"
-            sizeBytes < 1024L * 1024L -> "${sizeBytes / 1024L} KB"
-            else -> String.format("%.1f MB", sizeBytes.toDouble() / (1024.0 * 1024.0))
-        }
-
     val typeBadge: String
         get() = when (kind) {
-            AttachmentKind.PHOTO -> "Photo"
-            AttachmentKind.VIDEO -> "Video"
-            AttachmentKind.FOLDER -> "Folder"
-            AttachmentKind.WORKSPACE_FILE -> "Workspace"
-            AttachmentKind.RECENT -> "Recent"
-            AttachmentKind.FILE -> mimeType.substringAfterLast('/', "File").uppercase().take(8)
+            AttachmentKind.PHOTO -> "IMG"
+            AttachmentKind.VIDEO -> "VID"
+            AttachmentKind.FOLDER -> "DIR"
+            AttachmentKind.WORKSPACE_FILE -> "WS"
+            AttachmentKind.RECENT, AttachmentKind.FILE -> {
+                val ext = displayName.substringAfterLast('.', "").uppercase(Locale.US)
+                if (ext.length in 1..5) ext else kind.defaultBadge
+            }
+        }
+
+    val formattedSize: String
+        get() = when {
+            sizeBytes <= 0L -> if (kind == AttachmentKind.FOLDER) "Folder" else "Unknown size"
+            sizeBytes < 1024L -> "$sizeBytes B"
+            sizeBytes < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", sizeBytes / 1024.0)
+            else -> String.format(Locale.US, "%.1f MB", sizeBytes / (1024.0 * 1024.0))
         }
 }
 
 /**
- * Resolves Android content:// URIs, SAF document trees, and workspace files without fabricating
- * fake filesystem paths. Uses ContentResolver to inspect metadata, retain persistable URI
- * permissions where supported, and safely extract text previews for code/text files while keeping
- * binary files (photos, videos, archives) as structured tool/URI references.
+ * Resolves Android Content URIs (SAF documents, Photo Picker media, SAF DocumentTrees)
+ * and local WorkspaceFileNodes via ContentResolver without fabricating fake file paths.
  */
 class AttachmentResolver(private val context: Context) {
 
-    private val textExtensions = setOf(
-        "kt", "kts", "java", "xml", "json", "md", "txt", "py", "js", "ts", "tsx", "jsx",
-        "html", "css", "sh", "yaml", "yml", "toml", "properties", "gradle", "sql", "csv", "c", "cpp", "rs", "go"
-    )
+    private val contentResolver = context.contentResolver
 
-    fun resolveContentUri(uri: Uri, kind: AttachmentKind): Result<ChatAttachmentItem> {
-        return runCatching {
-            val resolver = context.contentResolver
-
-            // Attempt to retain persistable read permission when offered by SAF / DocumentProvider
+    suspend fun resolveContentUri(uri: Uri, kind: AttachmentKind): Result<ChatAttachmentItem> =
+        withContext(Dispatchers.IO) {
             runCatching {
-                resolver.takePersistableUriPermission(
+                try {
+                    val takeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    contentResolver.takePersistableUriPermission(uri, takeFlags)
+                } catch (_: SecurityException) {
+                    // Photo Picker URIs or transient SAF URIs may not support persistable permission; session read grant still works.
+                }
+
+                var displayName = uri.lastPathSegment?.substringAfterLast('/') ?: "attachment"
+                var sizeBytes = -1L
+
+                contentResolver.query(
                     uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
-            }
-
-            if (kind == AttachmentKind.FOLDER) {
-                return resolveFolderTreeUri(uri)
-            }
-
-            var displayName = uri.lastPathSegment?.substringAfterLast('/') ?: "attachment"
-            var sizeBytes = 0L
-
-            resolver.query(
-                uri,
-                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
-                null,
-                null,
-                null
-            )?.use { cursor ->
-                val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
-                if (cursor.moveToFirst()) {
-                    if (nameIndex >= 0 && !cursor.isNull(nameIndex)) {
-                        displayName = cursor.getString(nameIndex) ?: displayName
-                    }
-                    if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) {
-                        sizeBytes = cursor.getLong(sizeIndex)
+                    arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                            displayName = cursor.getString(nameIdx)
+                        }
+                        if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                            sizeBytes = cursor.getLong(sizeIdx)
+                        }
                     }
                 }
-            }
 
-            val detectedMime = resolver.getType(uri) ?: inferMimeFromName(displayName, kind)
-            val isTextLike = isTextMimeOrExtension(detectedMime, displayName) &&
-                kind != AttachmentKind.PHOTO &&
-                kind != AttachmentKind.VIDEO
-
-            // Verify actual stream accessibility via ContentResolver
-            var textPreview: String? = null
-            resolver.openInputStream(uri)?.use { stream ->
-                if (isTextLike && (sizeBytes in 0..(128 * 1024))) {
-                    val bytes = stream.readBytes()
-                    if (sizeBytes == 0L) sizeBytes = bytes.size.toLong()
-                    textPreview = bytes.toString(Charsets.UTF_8).take(2400)
+                val mimeType = contentResolver.getType(uri) ?: inferMimeType(displayName, kind)
+                val textSnippet = if (isLikelyTextMimeOrName(mimeType, displayName)) {
+                    readTextPreviewFromUri(uri, maxChars = 2_400)
                 } else {
-                    // Verify at least 1 byte can be read without loading full binary into memory
-                    val probe = ByteArray(64)
-                    stream.read(probe)
+                    null
                 }
-            } ?: throw IllegalStateException("File URI tidak dapat diakses melalui ContentResolver: $displayName")
 
-            ChatAttachmentItem(
-                uriString = uri.toString(),
-                displayName = displayName,
-                mimeType = detectedMime,
-                sizeBytes = sizeBytes,
-                kind = kind,
-                workspaceRelativePath = null,
-                isBinary = !isTextLike,
-                textPreview = textPreview
-            )
-        }
-    }
-
-    fun resolveFolderTreeUri(treeUri: Uri): Result<ChatAttachmentItem> {
-        return runCatching {
-            val resolver = context.contentResolver
-            runCatching {
-                resolver.takePersistableUriPermission(
-                    treeUri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                ChatAttachmentItem(
+                    uriString = uri.toString(),
+                    displayName = displayName,
+                    mimeType = mimeType,
+                    sizeBytes = sizeBytes.coerceAtLeast(0L),
+                    kind = kind,
+                    textSnippet = textSnippet
                 )
             }
-
-            val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
-            val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId)
-            var folderName = treeDocId.substringAfterLast(':').substringAfterLast('/').ifBlank { "SAF Folder" }
-
-            resolver.query(
-                docUri,
-                arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
-                null,
-                null,
-                null
-            )?.use { cursor ->
-                if (cursor.moveToFirst() && !cursor.isNull(0)) {
-                    folderName = cursor.getString(0) ?: folderName
-                }
-            }
-
-            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, treeDocId)
-            val childNames = mutableListOf<String>()
-            resolver.query(
-                childrenUri,
-                arrayOf(
-                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                    DocumentsContract.Document.COLUMN_MIME_TYPE
-                ),
-                null,
-                null,
-                null
-            )?.use { cursor ->
-                while (cursor.moveToNext() && childNames.size < 25) {
-                    val name = cursor.getString(0) ?: continue
-                    val mime = cursor.getString(1).orEmpty()
-                    val suffix = if (mime == DocumentsContract.Document.MIME_TYPE_DIR) "/" else ""
-                    childNames.add("$name$suffix")
-                }
-            } ?: throw IllegalStateException("Folder SAF tidak dapat dibaca melalui ContentResolver.")
-
-            ChatAttachmentItem(
-                uriString = treeUri.toString(),
-                displayName = folderName,
-                mimeType = DocumentsContract.Document.MIME_TYPE_DIR,
-                sizeBytes = 0L,
-                kind = AttachmentKind.FOLDER,
-                workspaceRelativePath = null,
-                isBinary = false,
-                childEntriesSummary = if (childNames.isEmpty()) "(Folder kosong)" else childNames.joinToString(", ")
-            )
         }
-    }
 
-    fun resolveWorkspaceFile(workspaceRootPath: String, node: WorkspaceFileNode): Result<ChatAttachmentItem> {
-        return runCatching {
-            val root = File(workspaceRootPath)
-            val resolved = when (val res = WorkspacePathGuard.resolveInsideWorkspace(root, node.relativePath)) {
-                is WorkspacePathGuard.PathValidationResult.Allowed -> res.canonicalFile
-                is WorkspacePathGuard.PathValidationResult.Denied -> throw SecurityException(res.reason)
+    suspend fun resolveFolderTreeUri(treeUri: Uri): Result<ChatAttachmentItem> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                try {
+                    contentResolver.takePersistableUriPermission(
+                        treeUri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                } catch (_: SecurityException) {
+                    // Ignore if persistable permission is not supported by provider
+                }
+
+                val docId = DocumentsContract.getTreeDocumentId(treeUri)
+                val folderName = docId.substringAfterLast(':').substringAfterLast('/').ifBlank {
+                    treeUri.lastPathSegment ?: "SAF_Folder"
+                }
+
+                val childrenNames = mutableListOf<String>()
+                try {
+                    val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+                    contentResolver.query(
+                        childrenUri,
+                        arrayOf(
+                            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                            DocumentsContract.Document.COLUMN_MIME_TYPE
+                        ),
+                        null,
+                        null,
+                        null
+                    )?.use { cursor ->
+                        val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                        val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                        while (cursor.moveToNext() && childrenNames.size < 20) {
+                            val name = if (nameIdx >= 0 && !cursor.isNull(nameIdx)) cursor.getString(nameIdx) else "item"
+                            val mime = if (mimeIdx >= 0 && !cursor.isNull(mimeIdx)) cursor.getString(mimeIdx) else ""
+                            val suffix = if (mime == DocumentsContract.Document.MIME_TYPE_DIR) "/" else ""
+                            childrenNames.add("$name$suffix")
+                        }
+                    }
+                } catch (_: Exception) {
+                    // Fallback if provider restricts child query
+                }
+
+                val childSummary = if (childrenNames.isNotEmpty()) {
+                    "Contents (${childrenNames.size} entries): ${childrenNames.joinToString(", ")}"
+                } else {
+                    "SAF DocumentTree URI granted"
+                }
+
+                ChatAttachmentItem(
+                    uriString = treeUri.toString(),
+                    displayName = folderName,
+                    mimeType = DocumentsContract.Document.MIME_TYPE_DIR,
+                    sizeBytes = 0L,
+                    kind = AttachmentKind.FOLDER,
+                    childSummary = childSummary
+                )
             }
-            if (!resolved.exists()) {
-                throw IllegalArgumentException("File workspace tidak ditemukan: ${node.relativePath}")
+        }
+
+    suspend fun resolveWorkspaceFile(
+        workspaceRootPath: String,
+        node: WorkspaceFileNode
+    ): Result<ChatAttachmentItem> = withContext(Dispatchers.IO) {
+        runCatching {
+            val rootDir = File(workspaceRootPath).canonicalFile
+            val target = File(rootDir, node.relativePath).canonicalFile
+            require(target.path.startsWith(rootDir.path)) {
+                "Path berada di luar workspace root."
+            }
+            require(target.exists()) {
+                "File '${node.relativePath}' tidak ditemukan di workspace."
             }
 
-            if (resolved.isDirectory) {
-                val children = resolved.listFiles()?.take(25)?.joinToString(", ") {
+            if (target.isDirectory) {
+                val children = target.listFiles()?.take(20)?.map {
                     if (it.isDirectory) "${it.name}/" else it.name
                 }.orEmpty()
                 ChatAttachmentItem(
-                    uriString = Uri.fromFile(resolved).toString(),
-                    displayName = node.name,
+                    uriString = Uri.fromFile(target).toString(),
+                    displayName = node.relativePath,
                     mimeType = DocumentsContract.Document.MIME_TYPE_DIR,
                     sizeBytes = 0L,
                     kind = AttachmentKind.WORKSPACE_FILE,
-                    workspaceRelativePath = node.relativePath,
-                    isBinary = false,
-                    childEntriesSummary = children.ifBlank { "(Direktori kosong)" }
+                    childSummary = if (children.isNotEmpty()) {
+                        "Entries: ${children.joinToString(", ")}"
+                    } else {
+                        "Empty workspace directory"
+                    }
                 )
             } else {
-                val mime = inferMimeFromName(node.name, AttachmentKind.WORKSPACE_FILE)
-                val isText = isTextMimeOrExtension(mime, node.name)
-                val preview = if (isText && resolved.length() <= 128 * 1024) {
-                    runCatching { resolved.readText(Charsets.UTF_8).take(2400) }.getOrNull()
-                } else null
+                val mimeType = inferMimeType(target.name, AttachmentKind.WORKSPACE_FILE)
+                val snippet = if (isLikelyTextMimeOrName(mimeType, target.name)) {
+                    target.bufferedReader().use { reader ->
+                        val buf = CharArray(2_400)
+                        val read = reader.read(buf)
+                        if (read > 0) String(buf, 0, read) else ""
+                    }
+                } else {
+                    null
+                }
                 ChatAttachmentItem(
-                    uriString = Uri.fromFile(resolved).toString(),
-                    displayName = node.name,
-                    mimeType = mime,
-                    sizeBytes = resolved.length(),
+                    uriString = Uri.fromFile(target).toString(),
+                    displayName = node.relativePath,
+                    mimeType = mimeType,
+                    sizeBytes = target.length(),
                     kind = AttachmentKind.WORKSPACE_FILE,
-                    workspaceRelativePath = node.relativePath,
-                    isBinary = !isText,
-                    textPreview = preview
+                    textSnippet = snippet
                 )
             }
         }
     }
 
-    /**
-     * Formats resolved attachments into a structured tool/reference block for the agent orchestrator.
-     * Binary attachments (images, videos, archives) are passed as verified Android URI references
-     * without dumping binary bytes into the LLM context.
-     */
-    fun formatAttachmentsForAgentContext(attachments: List<ChatAttachmentItem>): String {
-        if (attachments.isEmpty()) return ""
+    fun formatAttachmentsForAgentContext(items: List<ChatAttachmentItem>): String {
+        if (items.isEmpty()) return ""
         return buildString {
-            appendLine("[ATTACHMENTS RESOLVED VIA ANDROID ATTACHMENT_RESOLVER (${attachments.size})]")
-            attachments.forEachIndexed { idx, item ->
-                append("${idx + 1}. ${item.displayName} [${item.kind.label} · ${item.mimeType} · ${item.formattedSize}]")
-                if (item.workspaceRelativePath != null) {
-                    appendLine(" -> workspace_path: ${item.workspaceRelativePath}")
-                } else {
-                    appendLine(" -> android_uri: ${item.uriString}")
+            append("[ATTACHED_CONTEXT count=${items.size}]\n")
+            items.forEachIndexed { index, item ->
+                append("${index + 1}. [${item.kind.label}] ${item.displayName} (${item.mimeType}, ${item.formattedSize})\n")
+                append("   URI: ${item.uriString}\n")
+                if (!item.childSummary.isNullOrBlank()) {
+                    append("   Folder Info: ${item.childSummary}\n")
                 }
-                when {
-                    !item.childEntriesSummary.isNullOrBlank() -> {
-                        appendLine("   Folder contents: ${item.childEntriesSummary}")
-                    }
-                    item.isBinary -> {
-                        appendLine("   [Binary Media/Document Reference: accessible via ContentResolver URI ${item.uriString}; binary bytes omitted from prompt]")
-                    }
-                    !item.textPreview.isNullOrBlank() -> {
-                        val snippet = item.textPreview.lines().take(24).joinToString("\n   ")
-                        appendLine("   Content Preview:\n   $snippet")
-                    }
+                if (!item.textSnippet.isNullOrBlank()) {
+                    val preview = item.textSnippet.trim().take(800)
+                    append("   Content Preview:\n```\n$preview\n```\n")
                 }
             }
-        }.trim()
+            append("[/ATTACHED_CONTEXT]")
+        }
     }
 
-    private fun isTextMimeOrExtension(mimeType: String, fileName: String): Boolean {
-        val ext = fileName.substringAfterLast('.', "").lowercase()
-        return mimeType.startsWith("text/") ||
-            mimeType.contains("json") ||
-            mimeType.contains("xml") ||
-            mimeType.contains("javascript") ||
-            ext in textExtensions
+    private fun readTextPreviewFromUri(uri: Uri, maxChars: Int): String? {
+        return try {
+            contentResolver.openInputStream(uri)?.bufferedReader()?.use { reader ->
+                val buffer = CharArray(maxChars)
+                val count = reader.read(buffer)
+                if (count > 0) String(buffer, 0, count) else null
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
-    private fun inferMimeFromName(fileName: String, kind: AttachmentKind): String {
-        val ext = fileName.substringAfterLast('.', "").lowercase()
+    private fun isLikelyTextMimeOrName(mimeType: String, name: String): Boolean {
+        if (mimeType.startsWith("text/")) return true
+        if (mimeType in setOf(
+                "application/json",
+                "application/xml",
+                "application/javascript",
+                "application/x-sh",
+                "application/toml",
+                "application/yaml"
+            )
+        ) return true
+        val lower = name.lowercase(Locale.US)
+        return lower.endsWith(".kt") ||
+            lower.endsWith(".kts") ||
+            lower.endsWith(".java") ||
+            lower.endsWith(".py") ||
+            lower.endsWith(".js") ||
+            lower.endsWith(".ts") ||
+            lower.endsWith(".tsx") ||
+            lower.endsWith(".json") ||
+            lower.endsWith(".md") ||
+            lower.endsWith(".txt") ||
+            lower.endsWith(".xml") ||
+            lower.endsWith(".yaml") ||
+            lower.endsWith(".yml") ||
+            lower.endsWith(".toml") ||
+            lower.endsWith(".sh") ||
+            lower.endsWith(".html") ||
+            lower.endsWith(".css")
+    }
+
+    private fun inferMimeType(displayName: String, kind: AttachmentKind): String {
+        val lower = displayName.lowercase(Locale.US)
         return when {
-            kind == AttachmentKind.PHOTO -> "image/*"
-            kind == AttachmentKind.VIDEO -> "video/*"
-            kind == AttachmentKind.FOLDER -> DocumentsContract.Document.MIME_TYPE_DIR
-            ext in setOf("png", "jpg", "jpeg", "webp", "gif") -> "image/$ext"
-            ext in setOf("mp4", "mkv", "webm", "mov") -> "video/$ext"
-            ext == "json" -> "application/json"
-            ext == "pdf" -> "application/pdf"
-            ext in textExtensions -> "text/plain"
+            kind == AttachmentKind.PHOTO || lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".webp") -> "image/*"
+            kind == AttachmentKind.VIDEO || lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".webm") -> "video/*"
+            lower.endsWith(".json") -> "application/json"
+            lower.endsWith(".md") -> "text/markdown"
+            lower.endsWith(".kt") || lower.endsWith(".kts") || lower.endsWith(".py") || lower.endsWith(".js") || lower.endsWith(".ts") || lower.endsWith(".txt") -> "text/plain"
             else -> "application/octet-stream"
         }
     }

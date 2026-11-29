@@ -141,7 +141,13 @@ fun CompactAgentStatusBar(
 
     val compactStatusWord = when (visualStatus) {
         ActiveAgentVisualStatus.PAUSED -> "Paused (${runState.currentStage.label})"
-        ActiveAgentVisualStatus.PROCESSING -> "Processing · ${runState.currentStage.label}"
+        ActiveAgentVisualStatus.PROCESSING -> {
+            if (runState.activeJobCount > 1) {
+                "${runState.activeJobCount} Parallel Sessions · ${runState.currentStage.label}"
+            } else {
+                "Processing · ${runState.currentStage.label}"
+            }
+        }
         ActiveAgentVisualStatus.CONNECTED_TO_MCP -> {
             val mcpLabel = runState.connectedMcpToolLabel
                 ?: enabledMcpNames.firstOrNull()
@@ -585,11 +591,12 @@ fun AgentWorkspaceControlSheet(
                             )
                         },
                         shape = RoundedCornerShape(NexaRadius.pill),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                         modifier = Modifier.weight(1f)
                     ) {
-                        Icon(Icons.Outlined.LowPriority, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Outlined.LowPriority, contentDescription = null, modifier = Modifier.size(15.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Prioritas", style = MaterialTheme.typography.labelMedium)
+                        Text("Prioritas", style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     OutlinedButton(
                         onClick = {
@@ -601,11 +608,12 @@ fun AgentWorkspaceControlSheet(
                             )
                         },
                         shape = RoundedCornerShape(NexaRadius.pill),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                         modifier = Modifier.weight(1f)
                     ) {
-                        Icon(Icons.Outlined.Block, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Outlined.Block, contentDescription = null, modifier = Modifier.size(15.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Constraint", style = MaterialTheme.typography.labelMedium)
+                        Text("Constraint", style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     OutlinedButton(
                         onClick = {
@@ -617,11 +625,12 @@ fun AgentWorkspaceControlSheet(
                             )
                         },
                         shape = RoundedCornerShape(NexaRadius.pill),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                         modifier = Modifier.weight(1f)
                     ) {
-                        Icon(Icons.Outlined.History, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Outlined.History, contentDescription = null, modifier = Modifier.size(15.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Rollback", style = MaterialTheme.typography.labelMedium)
+                        Text("Rollback", style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -752,7 +761,7 @@ fun PrecisionAttachmentComposerBar(
     onStopOrCancelRun: () -> Unit
 ) {
     val nexaColors = LocalNexaColors.current
-    val isLiveSteering = runState.isRunning || runState.isPaused || isSteeringModeForced
+    val isLiveSteering = isSteeringModeForced
     val hasPayload = prompt.isNotBlank() || pendingAttachments.isNotEmpty()
 
     Column(

@@ -123,13 +123,7 @@ fun HomeDashboardScreen(
     val activeAgents = agents.count {
         it.status == "RUNNING" || it.status == "PLANNING" || it.status == "WAITING_APPROVAL"
     }
-    var selectedWorkspaceId by remember(workspaces) {
-        mutableStateOf(workspaces.firstOrNull()?.id)
-    }
-    val featuredWorkspace = workspaces.firstOrNull { it.id == selectedWorkspaceId } ?: workspaces.firstOrNull()
-    var selectedBotAgentId by remember { mutableStateOf<String?>(null) }
-    var quickPrompt by remember { mutableStateOf("") }
-    var showProjectPickerDialog by remember { mutableStateOf(false) }
+    val featuredWorkspace = workspaces.firstOrNull()
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -150,7 +144,7 @@ fun HomeDashboardScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
-                        text = if (runState.isRunning) runState.currentStage.label else "AI Agent Bot",
+                        text = if (runState.isRunning) runState.currentStage.label else "Workspace Control",
                         style = MaterialTheme.typography.headlineMedium,
                         color = MaterialTheme.colorScheme.onBackground,
                         maxLines = 1,
@@ -159,11 +153,12 @@ fun HomeDashboardScreen(
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(NexaSpacing.xs)) {
                     TactileGlassCircleButton(
-                        icon = Icons.Outlined.HelpOutline,
-                        contentDescription = "Panduan Cara Pakai & Setup",
-                        onClick = onOpenUsageGuide,
+                        icon = Icons.AutoMirrored.Outlined.Chat,
+                        contentDescription = "Open Agent Chat",
+                        onClick = onOpenAgentChat,
                         size = 48.dp,
-                        modifier = Modifier.testTag("home_open_guide_button")
+                        active = true,
+                        modifier = Modifier.testTag("home_open_agent_chat_button")
                     )
                     TactileGlassCircleButton(
                         icon = Icons.Outlined.Refresh,
@@ -183,165 +178,6 @@ fun HomeDashboardScreen(
                         modifier = Modifier.testTag("home_stop_all_button")
                     )
                 }
-            }
-        }
-
-        // 1B. Chat-First AI Agent Bot Command Center (Project Directory + Agent Selector + Quick Input + MCP Templates)
-        item {
-            BentoTile(
-                highlighted = true,
-                accentBorder = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = "AI CHAT / AGENT BOT",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        Text(
-                            text = "Suruh Agent di Direktori Proyek",
-                            style = MaterialTheme.typography.titleLarge,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                    }
-                    StatusDotLabel(
-                        label = permissionPreset.shortLabel,
-                        color = when (permissionPreset) {
-                            AgentPermissionPreset.SANDBOXED -> nexaColors.success
-                            AgentPermissionPreset.ASK_PERMISSION -> MaterialTheme.colorScheme.primary
-                            AgentPermissionPreset.FULL_ACCESS -> nexaColors.warning
-                        }
-                    )
-                }
-
-                Spacer(Modifier.height(NexaSpacing.xs))
-
-                // 1) Active Project Directory Selector Pill
-                Surface(
-                    shape = RoundedCornerShape(NexaRadius.md),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    border = BorderStroke(NexaBorder.hairline, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(NexaRadius.md))
-                        .clickable {
-                            if (workspaces.size > 1) {
-                                showProjectPickerDialog = true
-                            } else {
-                                onOpenAgentChat()
-                            }
-                        }
-                        .testTag("home_select_project_directory")
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.FolderOpen,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(NexaIconSize.sm)
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Direktori Proyek: ${featuredWorkspace?.name ?: "Starter Project"}",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = featuredWorkspace?.rootPath ?: "/files/workspaces/starter",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                        Text(
-                            text = if (workspaces.size > 1) "Ganti ▾" else "Aktif",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                }
-
-                Spacer(Modifier.height(NexaSpacing.sm))
-
-                // Action Buttons: Open Multi-Session Chat & 1-Tap MCP Templates (Canva, GitHub, dll.)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(NexaSpacing.xs)
-                ) {
-                    Button(
-                        onClick = onOpenAgentChat,
-                        shape = RoundedCornerShape(NexaRadius.pill),
-                        modifier = Modifier
-                            .weight(1f)
-                            .defaultMinSize(minHeight = NexaTouchTarget.minSize)
-                            .testTag("home_open_agent_chat_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Outlined.Chat,
-                            contentDescription = null,
-                            modifier = Modifier.size(NexaIconSize.xs)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text("Buka Sesi Chat", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    FilledTonalButton(
-                        onClick = {
-                            if (featuredWorkspace != null) {
-                                onOpenWorkspaceMcpSetup(featuredWorkspace.id)
-                            } else {
-                                onNavigateToTeams()
-                            }
-                        },
-                        shape = RoundedCornerShape(NexaRadius.pill),
-                        modifier = Modifier
-                            .weight(1f)
-                            .defaultMinSize(minHeight = NexaTouchTarget.minSize)
-                            .testTag("home_open_mcp_setup_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Extension,
-                            contentDescription = null,
-                            modifier = Modifier.size(NexaIconSize.xs)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text("MCP (Canva/GitHub)", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                }
-
-                Spacer(Modifier.height(NexaSpacing.sm))
-                Text(
-                    text = "Izin Agent: ${permissionPreset.summary}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(Modifier.height(NexaSpacing.xs))
-                SegmentedCapsuleBar(
-                    labels = AgentPermissionPreset.entries.map { it.shortLabel },
-                    selectedIndex = permissionPreset.ordinal,
-                    onSelect = { idx -> onSelectPermissionPreset(AgentPermissionPreset.entries[idx]) },
-                    tagPrefix = "home_permission_preset"
-                )
             }
         }
 
@@ -697,50 +533,5 @@ fun HomeDashboardScreen(
                 }
             }
         }
-    }
-
-    if (showProjectPickerDialog) {
-        AlertDialog(
-            onDismissRequest = { showProjectPickerDialog = false },
-            title = { Text("Pilih Direktori Proyek") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(NexaSpacing.xs)) {
-                    workspaces.forEach { ws ->
-                        val isSelected = ws.id == featuredWorkspace?.id
-                        Surface(
-                            shape = RoundedCornerShape(NexaRadius.md),
-                            color = if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(NexaRadius.md))
-                                .clickable {
-                                    selectedWorkspaceId = ws.id
-                                    showProjectPickerDialog = false
-                                }
-                        ) {
-                            Column(modifier = Modifier.padding(12.dp)) {
-                                Text(
-                                    text = ws.name,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = ws.rootPath,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showProjectPickerDialog = false }) {
-                    Text("Tutup")
-                }
-            }
-        )
     }
 }

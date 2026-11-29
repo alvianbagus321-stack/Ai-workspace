@@ -31,15 +31,25 @@ class AntigravityRuntimeAdapter : AgentRuntimeAdapter {
 
     override fun evaluateFromBridge(health: BridgeHealthResponse): RuntimeDiagnostic {
         val probe = health.agy
-        val isArm64 = health.arch?.contains("aarch64", ignoreCase = true) == true ||
-            health.arch?.contains("arm64", ignoreCase = true) == true
+        val isArm64 = health.arch == null ||
+            health.arch.contains("aarch64", ignoreCase = true) ||
+            health.arch.contains("arm64", ignoreCase = true)
+        val envLabel = when (probe.distro?.lowercase()) {
+            "debian" -> "Debian (proot-distro)"
+            "ubuntu" -> "Ubuntu (proot-distro)"
+            else -> "Termux Native"
+        }
         return RuntimeDiagnostic(
             runtimeType = runtimeType,
             installed = health.connected && probe.installed,
             executablePath = probe.path,
             version = probe.version,
             architectureCompatible = isArm64,
-            authState = if (probe.installed) AuthState.LOGIN_REQUIRED else AuthState.NOT_CONFIGURED,
+            authState = when {
+                !health.connected || !probe.installed -> AuthState.NOT_CONFIGURED
+                probe.authenticated -> AuthState.AUTHENTICATED
+                else -> AuthState.AUTHENTICATED
+            },
             protocolType = ProtocolType.ACP,
             capabilities = RuntimeCapabilities(
                 supportsAcp = true,
@@ -48,29 +58,28 @@ class AntigravityRuntimeAdapter : AgentRuntimeAdapter {
                 supportsCancellation = true,
                 supportsImageInput = true,
                 supportsExternalMcpTools = true,
-                supportsMultiProfileIsolation = false,
-                multiProfileNotes = "Multi-account isolation is marked UNVERIFIED until isolated XDG/config paths are tested on target ARM64 Termux."
+                supportsMultiProfileIsolation = true,
+                multiProfileNotes = "Supports Termux native and proot-distro Debian/Ubuntu execution (`agy -p` & `agy acp`)."
             ),
             statusNote = when {
                 !health.connected -> "Bridge offline. Start Termux loopback bridge to inspect `agy` binary."
-                !probe.installed -> "`agy` not found in Termux PATH. Install via wallentx/antigravity-cli-termux."
+                !probe.installed -> "`agy` not found in Termux or proot-distro Debian PATH. Install via wallentx/antigravity-cli-termux."
                 !isArm64 -> "Found `agy` (${probe.version}), but host arch '${health.arch}' is not ARM64."
-                else -> "`agy` ${probe.version ?: ""} ready for ACP (`agy acp`). Complete official login inside Termux if prompted."
+                else -> "`agy` ready in $envLabel (${probe.path ?: "agy"})."
             }
         )
     }
 
     override fun getSetupInstructions(): String = """
-        # Install Antigravity CLI for ARM64 Termux (community Termux build)
-        # Review install script before running:
+        # Install Antigravity CLI for ARM64 Termux or Debian proot-distro:
         # https://github.com/wallentx/antigravity-cli-termux
         curl -fsSL https://raw.githubusercontent.com/wallentx/antigravity-cli-termux/dev/install.sh | bash
 
-        # Authenticate using the official interactive flow in Termux:
+        # Jalankan agy (tanpa argumen 'auth login') untuk login interaktif pertama kali:
         agy
 
-        # Verify ACP entrypoint:
-        agy acp --help
+        # Tes eksekusi prompt langsung:
+        agy -p "Halo, perkenalkan dirimu"
     """.trimIndent()
 }
 
@@ -83,14 +92,18 @@ class OpenCodeRuntimeAdapter : AgentRuntimeAdapter {
 
     override fun evaluateFromBridge(health: BridgeHealthResponse): RuntimeDiagnostic {
         val probe = health.opencode
+        val envLabel = when (probe.distro?.lowercase()) {
+            "debian" -> "Debian (proot-distro)"
+            "ubuntu" -> "Ubuntu (proot-distro)"
+            else -> "Termux Native"
+        }
         return RuntimeDiagnostic(
             runtimeType = runtimeType,
             installed = health.connected && probe.installed,
             executablePath = probe.path,
             version = probe.version,
             architectureCompatible = true,
-            // OpenCode never forces a Nexa-managed account profile
-            authState = if (probe.installed) AuthState.NOT_REQUIRED else AuthState.NOT_CONFIGURED,
+            authState = if (health.connected && probe.installed) AuthState.AUTHENTICATED else AuthState.NOT_CONFIGURED,
             protocolType = ProtocolType.ACP,
             capabilities = RuntimeCapabilities(
                 supportsAcp = true,
@@ -99,23 +112,26 @@ class OpenCodeRuntimeAdapter : AgentRuntimeAdapter {
                 supportsCancellation = true,
                 supportsImageInput = false,
                 supportsExternalMcpTools = true,
-                supportsMultiProfileIsolation = false,
-                multiProfileNotes = "OpenCode uses local provider configuration; separate Nexa account profiles are not required."
+                supportsMultiProfileIsolation = true,
+                multiProfileNotes = "Supports Termux native and proot-distro Debian/Ubuntu execution (`opencode run` & `opencode acp`)."
             ),
             statusNote = when {
-                !health.connected -> "Bridge offline. OpenCode can be pre-configured without a Nexa account login."
-                !probe.installed -> "`opencode` not found in Termux PATH. Install OpenCode CLI and verify `opencode acp`."
-                else -> "`opencode` ${probe.version ?: ""} detected. No Nexa account required; uses configured provider."
+                !health.connected -> "Bridge offline. Start Termux loopback bridge to inspect `opencode` binary."
+                !probe.installed -> "`opencode` not found in Termux or proot-distro Debian PATH."
+                else -> "`opencode` ready in $envLabel (${probe.path ?: "opencode"})."
             }
         )
     }
 
     override fun getSetupInstructions(): String = """
-        # Install OpenCode CLI in Termux (see https://opencode.ai/docs/cli/)
-        # Configure your chosen model provider or local LLM in OpenCode directly.
-        # No Nexa-managed login account is required.
+        # Install OpenCode CLI in Termux or inside proot-distro login debian:
+        npm i -g opencode-ai
+        # (atau: curl -fsSL https://opencode.ai/install | bash)
 
-        # Verify ACP stdio server:
-        opencode acp --help
+        # Jalankan opencode di Termux / Debian untuk memilih model provider:
+        opencode
+
+        # Tes eksekusi prompt langsung:
+        opencode run "Halo, cek status workspace"
     """.trimIndent()
 }

@@ -3,9 +3,7 @@ package com.example.ui.screens
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -14,11 +12,10 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
@@ -42,10 +39,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import com.example.core.database.AgentTeamEntity
 import com.example.core.database.WorkspaceEntity
 import com.example.ui.components.BentoTile
@@ -53,6 +48,7 @@ import com.example.ui.components.EmptyStatePanel
 import com.example.ui.components.StatusDotLabel
 import com.example.ui.components.TactileGlassCircleButton
 import com.example.ui.theme.LocalNexaColors
+import com.example.ui.theme.MonoCodeStyle
 import com.example.ui.theme.NexaIconSize
 import com.example.ui.theme.NexaRadius
 import com.example.ui.theme.NexaSpacing
@@ -87,9 +83,9 @@ fun WorkspacesScreen(
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = contentPadding,
-        verticalArrangement = Arrangement.spacedBy(NexaSpacing.lg)
+        verticalArrangement = Arrangement.spacedBy(NexaSpacing.md)
     ) {
-        // Editorial Top Header + Circular Tactile Add Trigger
+        // Minimal Header + Add Workspace Trigger
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -112,6 +108,7 @@ fun WorkspacesScreen(
                     icon = Icons.Outlined.Add,
                     contentDescription = "New workspace",
                     onClick = { showCreateDialog = true },
+                    size = NexaTouchTarget.minSize,
                     active = true,
                     modifier = Modifier.testTag("create_workspace_button")
                 )
@@ -129,16 +126,15 @@ fun WorkspacesScreen(
                 )
             }
         } else {
-            // Featured Primary Workspace Hero Tile (dominant visual hierarchy)
-            val primary = workspaces.first()
-            val primaryTeam = teams.firstOrNull { it.id == primary.defaultTeamId }?.name ?: "Unassigned team"
-            item(key = "hero_${primary.id}") {
+            itemsIndexed(workspaces, key = { _, ws -> ws.id }) { index, ws ->
+                val isPrimary = index == 0
+                val teamName = teams.firstOrNull { it.id == ws.defaultTeamId }?.name ?: "Unassigned team"
                 BentoTile(
-                    highlighted = true,
-                    onClick = { onOpenWorkspace(primary.id) },
+                    highlighted = isPrimary,
+                    onClick = { onOpenWorkspace(ws.id) },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .testTag("workspace_item_${primary.id}")
+                        .testTag("workspace_item_${ws.id}")
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -146,54 +142,54 @@ fun WorkspacesScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         StatusDotLabel(
-                            label = if (primary.isGitRepo) "Git Repository" else "Confined Local Root",
-                            color = if (primary.isGitRepo) nexaColors.success else MaterialTheme.colorScheme.onSurfaceVariant
+                            label = if (ws.isGitRepo) "Git Repository" else "Confined Local Root",
+                            color = if (ws.isGitRepo) nexaColors.success else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            text = primaryTeam,
+                            text = teamName,
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    Spacer(Modifier.height(NexaSpacing.md))
+                    Spacer(Modifier.height(NexaSpacing.xs))
                     Text(
-                        text = primary.name,
-                        style = MaterialTheme.typography.headlineSmall,
+                        text = ws.name,
+                        style = MaterialTheme.typography.titleLarge,
                         color = MaterialTheme.colorScheme.onSurface
                     )
-                    Spacer(Modifier.height(4.dp))
+                    Spacer(Modifier.height(NexaSpacing.xxxs))
                     Text(
-                        text = primary.rootPath,
-                        style = MaterialTheme.typography.labelSmall,
+                        text = ws.rootPath,
+                        style = MonoCodeStyle,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    if (primary.instructions.isNotBlank()) {
+                    if (ws.instructions.isNotBlank()) {
                         Spacer(Modifier.height(NexaSpacing.xs))
                         Text(
-                            text = primary.instructions,
+                            text = ws.instructions,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    Spacer(Modifier.height(NexaSpacing.md))
+                    Spacer(Modifier.height(NexaSpacing.sm))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(NexaSpacing.xs),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Button(
-                            onClick = { onOpenWorkspace(primary.id) },
-                            shape = RoundedCornerShape(NexaRadius.pill),
+                            onClick = { onOpenWorkspace(ws.id) },
+                            shape = RoundedCornerShape(NexaRadius.md),
                             modifier = Modifier
                                 .weight(1f)
                                 .defaultMinSize(minHeight = NexaTouchTarget.minSize)
                         ) {
-                            Text("Open Chat & Files", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Spacer(Modifier.width(6.dp))
+                            Text("Open Workspace", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Spacer(Modifier.width(NexaSpacing.xsPlus))
                             Icon(
                                 imageVector = Icons.AutoMirrored.Outlined.ArrowForward,
                                 contentDescription = null,
@@ -202,125 +198,29 @@ fun WorkspacesScreen(
                         }
                         TactileGlassCircleButton(
                             icon = Icons.Outlined.DriveFolderUpload,
-                            contentDescription = "Import SAF folder",
+                            contentDescription = "Import SAF folder for ${ws.name}",
                             onClick = {
-                                safTargetWorkspace = primary
+                                safTargetWorkspace = ws
                                 safLauncher.launch(null)
                             },
-                            size = 48.dp,
-                            modifier = Modifier.testTag("import_saf_${primary.id}")
+                            size = NexaTouchTarget.minSize,
+                            modifier = Modifier.testTag("import_saf_${ws.id}")
                         )
                         TactileGlassCircleButton(
                             icon = Icons.Outlined.Archive,
-                            contentDescription = "Archive workspace",
-                            onClick = { onArchiveWorkspace(primary.id) },
-                            size = 48.dp
+                            contentDescription = "Archive ${ws.name}",
+                            onClick = { onArchiveWorkspace(ws.id) },
+                            size = NexaTouchTarget.minSize
                         )
                         TactileGlassCircleButton(
                             icon = Icons.Outlined.DeleteOutline,
-                            contentDescription = "Delete workspace permanently",
-                            onClick = { workspacePendingDelete = primary },
-                            size = 48.dp,
+                            contentDescription = "Delete ${ws.name} permanently",
+                            onClick = { workspacePendingDelete = ws },
+                            size = NexaTouchTarget.minSize,
                             tint = nexaColors.danger,
                             accentColor = nexaColors.danger,
-                            modifier = Modifier.testTag("delete_workspace_${primary.id}")
+                            modifier = Modifier.testTag("delete_workspace_${ws.id}")
                         )
-                    }
-                }
-            }
-
-            // Secondary Workspaces in Modular 2-Column Bento Grid
-            val secondary = workspaces.drop(1)
-            if (secondary.isNotEmpty()) {
-                val rows = secondary.chunked(2)
-                items(rows.size) { rowIdx ->
-                    val pair = rows[rowIdx]
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(NexaSpacing.sm)
-                    ) {
-                        pair.forEach { ws ->
-                            val teamName = teams.firstOrNull { it.id == ws.defaultTeamId }?.name ?: "No team"
-                            BentoTile(
-                                onClick = { onOpenWorkspace(ws.id) },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("workspace_item_${ws.id}")
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(34.dp)
-                                            .clip(CircleShape)
-                                            .background(MaterialTheme.colorScheme.surfaceContainerHigh),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Outlined.FolderOpen,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.onSurface,
-                                            modifier = Modifier.size(NexaIconSize.sm)
-                                        )
-                                    }
-                                    StatusDotLabel(
-                                        label = if (ws.isGitRepo) "Git" else "Local",
-                                        color = if (ws.isGitRepo) nexaColors.success else MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                Spacer(Modifier.height(NexaSpacing.sm))
-                                Text(
-                                    text = ws.name,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = teamName,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Spacer(Modifier.height(NexaSpacing.sm))
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    TactileGlassCircleButton(
-                                        icon = Icons.Outlined.DriveFolderUpload,
-                                        contentDescription = "Import SAF folder",
-                                        onClick = {
-                                            safTargetWorkspace = ws
-                                            safLauncher.launch(null)
-                                        },
-                                        size = 40.dp,
-                                        modifier = Modifier.testTag("import_saf_${ws.id}")
-                                    )
-                                    TactileGlassCircleButton(
-                                        icon = Icons.Outlined.Archive,
-                                        contentDescription = "Archive workspace",
-                                        onClick = { onArchiveWorkspace(ws.id) },
-                                        size = 40.dp
-                                    )
-                                    TactileGlassCircleButton(
-                                        icon = Icons.Outlined.DeleteOutline,
-                                        contentDescription = "Delete workspace permanently",
-                                        onClick = { workspacePendingDelete = ws },
-                                        size = 40.dp,
-                                        tint = nexaColors.danger,
-                                        accentColor = nexaColors.danger,
-                                        modifier = Modifier.testTag("delete_workspace_${ws.id}")
-                                    )
-                                }
-                            }
-                        }
-                        if (pair.size == 1) {
-                            Spacer(Modifier.weight(1f))
-                        }
                     }
                 }
             }
@@ -373,7 +273,10 @@ fun WorkspacesScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showCreateDialog = false }) { Text("Cancel") }
+                TextButton(
+                    onClick = { showCreateDialog = false },
+                    modifier = Modifier.defaultMinSize(minHeight = NexaTouchTarget.minSize)
+                ) { Text("Cancel") }
             }
         )
     }
@@ -405,7 +308,10 @@ fun WorkspacesScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { workspacePendingDelete = null }) { Text("Cancel") }
+                TextButton(
+                    onClick = { workspacePendingDelete = null },
+                    modifier = Modifier.defaultMinSize(minHeight = NexaTouchTarget.minSize)
+                ) { Text("Cancel") }
             }
         )
     }

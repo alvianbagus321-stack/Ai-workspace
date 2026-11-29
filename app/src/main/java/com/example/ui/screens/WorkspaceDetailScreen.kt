@@ -14,16 +14,22 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -244,9 +250,10 @@ fun WorkspaceDetailScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
             .padding(
                 top = contentPadding.calculateTopPadding(),
-                bottom = contentPadding.calculateBottomPadding()
+                bottom = 8.dp
             )
     ) {
         // 1. Project Header with Project Name, Directory Info & Menu / Controls Button
@@ -691,7 +698,15 @@ private fun WorkspaceChatTab(
         )
 
         // 2. Primary Conversation Area
+        val listState = rememberLazyListState()
+        LaunchedEffect(messages.size) {
+            if (messages.isNotEmpty()) {
+                listState.animateScrollToItem(messages.lastIndex)
+            }
+        }
+
         LazyColumn(
+            state = listState,
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(NexaSpacing.sm)
         ) {
@@ -1147,8 +1162,10 @@ private fun WorkspaceConsoleTab(
             verticalArrangement = Arrangement.spacedBy(NexaSpacing.sm)
         ) {
             items(history, key = { it.id }) { item ->
+                val sessionTag = item.terminalSessionId.ifBlank { "term_session" }
+                val timingTag = if (item.isRunning) "RUNNING..." else "${item.result.durationMs}ms"
                 TerminalOutputBlock(
-                    title = "$ ${item.command}  (${item.result.durationMs}ms)",
+                    title = "[$sessionTag · ${item.agentName}] $ ${item.command}  ($timingTag)",
                     stdout = item.result.stdout,
                     stderr = item.result.stderr,
                     exitCode = item.result.exitCode

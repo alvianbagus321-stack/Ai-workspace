@@ -72,9 +72,12 @@ class DeviceToolBroker(
         bridgePort: Int,
         linuxMode: LinuxEnvironmentMode = LinuxEnvironmentMode.TERMUX_NATIVE
     ): ToolCallResult {
-        // 1. Idempotency check
-        idempotencyCache[request.idempotencyKey]?.let { cached ->
-            return cached
+        // 1. Idempotency check (bypass for live AI CLI and terminal commands so parallel agents always execute in fresh sessions)
+        val isLiveSessionTool = request.toolId == "runtime.invoke_ai_agent" || request.toolId == "terminal.execute"
+        if (!isLiveSessionTool) {
+            idempotencyCache[request.idempotencyKey]?.let { cached ->
+                return cached
+            }
         }
 
         // 2. Bounded step / loop protection
@@ -273,6 +276,175 @@ class DeviceToolBroker(
     ): ToolCallResult {
         val started = System.currentTimeMillis()
         val result: ToolCallResult = when (request.toolId) {
+            "runtime.invoke_ai_agent" -> {
+                val rawPrompt = request.arguments["prompt"].orEmpty().trim()
+                val requestedRuntimeId = request.arguments["runtimeId"].orEmpty().trim()
+                val health = termuxBridgeClient.lastHealthSnapshot?.takeIf { it.connected }
+                    ?: termuxBridgeClient.probeHealth(bridgePort)
+
+                if (!health.connected) {
+                    ToolCallResult(
+                        toolCallId = request.toolCallId,
+                        toolId = request.toolId,
+                        status = ToolCallStatus.FAILED,
+                        humanReadableSummary = "Termux Loopback Bridge belum aktif di 127.0.0.1:$bridgePort. Jalankan `bash ~/.nexa-bridge/start.sh` di Termux lalu coba lagi.",
+                        errorCode = "BRIDGE_OFFLINE",
+                        durationMs = System.currentTimeMillis() - started,
+                        verificationResult = VerificationResult(false, "Termux bridge offline on 127.0.0.1:$bridgePort")
+                    )
+                } else {
+                    val files = workspaceFileManager.listFiles(workspaceRootPath, "").getOrDefault(emptyList())
+                    val fileNames = files.take(25).joinToString(", ") {
+                        if (it.isDirectory) "${it.relativePath}/" else it.relativePath
+                    }
+                    val lowerPrompt = rawPrompt.lowercase()
+                    val wantsProjectFiles = lowerPrompt.contains("readme") ||
+                        lowerPrompt.contains("project") ||
+                        lowerPrompt.contains("workspace") ||
+                        lowerPrompt.contains("file") ||
+                        lowerPrompt.contains("baca") ||
+                        lowerPrompt.contains("analisis")
+                    val matchedFilesContent = files
+                        .filter { node ->
+                            !node.isDirectory && (
+                                rawPrompt.contains(node.name, ignoreCase = true) ||
+                                    (wantsProjectFiles && node.name.equals("README.md", ignoreCase = true))
+                                )
+                        }
+                        .take(2)
+                        .mapNotNull { node ->
+                            workspaceFileManager.readFile(workspaceRootPath, node.relativePath).getOrNull()?.let { content ->
+                                "--- File: ${node.relativePath} ---\n${content.take(2500)}"
+                            }
+                        }
+                        .joinToString("\n\n")
+
+                    val contextualPrompt = buildString {
+                        if (wantsProjectFiles || matchedFilesContent.isNotBlank()) {
+                            appendLine("[Workspace Files: ${fileNames.ifBlank { "empty" }}]")
+                            if (matchedFilesContent.isNotBlank()) {
+                                appendLine(matchedFilesContent)
+                            }
+                            appendLine()
+                        }
+                        append(rawPrompt)
+                    }
+
+                    val preferOpenCode = requestedRuntimeId == "rt_opencode"
+                    val candidates = buildList {
+                        if (preferOpenCode) {
+                            if (health.opencode.installed) add("opencode")
+                            if (health.agy.installed) add("agy")
+                            if (isEmpty()) {
+                                add("opencode")
+                                add("agy")
+                            }
+                        } else {
+                            if (health.agy.installed) add("agy")
+                            if (health.opencode.installed) add("opencode")
+                            if (isEmpty()) {
+                                add("agy")
+                                add("opencode")
+                            }
+                        }
+                    }
+
+                    val ansiRegex = Regex("\u001B\\[[;?0-9]*[a-zA-Z]")
+                    val cleanAgentSlug = request.agentId.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').take(12).ifBlank { "agent" }
+                    val agentTermSessionId = "term_${cleanAgentSlug}_${request.toolCallId.takeLast(6)}"
+                    var chosenRuntime = candidates.first()
+                    var lastExec = termuxBridgeClient.executeCommand(
+                        port = bridgePort,
+                        args = if (chosenRuntime == "opencode") listOf("opencode", "run", contextualPrompt) else listOf("agy", "-p", contextualPrompt),
+                        workingDir = workspaceRootPath,
+                        timeoutSec = 90,
+                        linuxMode = linuxMode,
+                        agentId = request.agentId,
+                        agentName = request.agentName,
+                        terminalSessionId = agentTermSessionId
+                    )
+                    if (!lastExec.success && chosenRuntime == "opencode" && lastExec.stdout.isBlank()) {
+                        lastExec = termuxBridgeClient.executeCommand(
+                            port = bridgePort,
+                            args = listOf("opencode", "-p", contextualPrompt),
+                            workingDir = workspaceRootPath,
+                            timeoutSec = 90,
+                            linuxMode = linuxMode,
+                            agentId = request.agentId,
+                            agentName = request.agentName,
+                            terminalSessionId = agentTermSessionId
+                        )
+                    }
+                    if (!lastExec.success && lastExec.stdout.isBlank() && candidates.size > 1) {
+                        val fallbackRuntime = candidates[1]
+                        val fallbackExec = termuxBridgeClient.executeCommand(
+                            port = bridgePort,
+                            args = if (fallbackRuntime == "opencode") listOf("opencode", "run", contextualPrompt) else listOf("agy", "-p", contextualPrompt),
+                            workingDir = workspaceRootPath,
+                            timeoutSec = 90,
+                            linuxMode = linuxMode,
+                            agentId = request.agentId,
+                            agentName = request.agentName,
+                            terminalSessionId = agentTermSessionId
+                        )
+                        if (fallbackExec.success || fallbackExec.stdout.isNotBlank()) {
+                            chosenRuntime = fallbackRuntime
+                            lastExec = fallbackExec
+                        }
+                    }
+
+                    val cleanOut = lastExec.stdout.replace(ansiRegex, "").trim()
+                    val cleanErr = lastExec.stderr.replace(ansiRegex, "").trim()
+                    val runtimeProbe = if (chosenRuntime == "opencode") health.opencode else health.agy
+                    val envUsed = runtimeProbe.distro?.takeIf { it.isNotBlank() } ?: linuxMode.label
+
+                    if (lastExec.success || cleanOut.isNotBlank()) {
+                        val replyText = cleanOut.ifBlank { cleanErr.ifBlank { "Perintah selesai dieksekusi oleh $chosenRuntime." } }
+                        ToolCallResult(
+                            toolCallId = request.toolCallId,
+                            toolId = request.toolId,
+                            status = ToolCallStatus.SUCCEEDED,
+                            structuredOutput = mapOf(
+                                "aiResponse" to replyText,
+                                "runtimeUsed" to chosenRuntime,
+                                "environment" to envUsed,
+                                "terminalSessionId" to lastExec.terminalSessionId
+                            ),
+                            humanReadableSummary = replyText,
+                            exitCode = lastExec.exitCode,
+                            durationMs = lastExec.durationMs,
+                            verificationResult = VerificationResult(true, "Executed via $chosenRuntime ($envUsed · session ${lastExec.terminalSessionId})")
+                        )
+                    } else {
+                        val diagnosticMsg = buildString {
+                            append("Gagal menjalankan AI CLI `$chosenRuntime` di $envUsed [Sesi ${lastExec.terminalSessionId}] (exit ${lastExec.exitCode}). ")
+                            if (cleanErr.isNotBlank()) {
+                                append("\nOutput CLI: ${cleanErr.take(400)}")
+                            } else {
+                                append("Pastikan `agy` atau `opencode` sudah terpasang dan sudah login di Termux atau `proot-distro login debian`.")
+                            }
+                        }
+                        ToolCallResult(
+                            toolCallId = request.toolCallId,
+                            toolId = request.toolId,
+                            status = ToolCallStatus.FAILED,
+                            structuredOutput = mapOf(
+                                "runtimeUsed" to chosenRuntime,
+                                "environment" to envUsed,
+                                "stderr" to cleanErr,
+                                "terminalSessionId" to lastExec.terminalSessionId
+                            ),
+                            humanReadableSummary = diagnosticMsg,
+                            exitCode = lastExec.exitCode,
+                            durationMs = lastExec.durationMs,
+                            errorCode = "AI_CLI_EXEC_FAILED",
+                            diagnostics = cleanErr,
+                            verificationResult = VerificationResult(false, "CLI exited with ${lastExec.exitCode} in ${lastExec.terminalSessionId}")
+                        )
+                    }
+                }
+            }
+
             "device.get_basic_info" -> {
                 val abis = Build.SUPPORTED_ABIS?.joinToString(", ") ?: "unknown"
                 val info = mapOf(
@@ -546,22 +718,37 @@ class DeviceToolBroker(
                     failedResult(request, started, "PATH_OUTSIDE_WORKSPACE", pathCheck.reason)
                 } else {
                     val safeCwd = (pathCheck as WorkspacePathGuard.PathValidationResult.Allowed).canonicalFile.canonicalPath
-                    val exec = termuxBridgeClient.executeCommand(bridgePort, argList, safeCwd, linuxMode = linuxMode)
+                    val requestedTermSession = request.arguments["terminalSessionId"]
+                    val exec = termuxBridgeClient.executeCommand(
+                        port = bridgePort,
+                        args = argList,
+                        workingDir = safeCwd,
+                        linuxMode = linuxMode,
+                        agentId = request.agentId,
+                        agentName = request.agentName,
+                        terminalSessionId = requestedTermSession
+                    )
                     ToolCallResult(
                         toolCallId = request.toolCallId,
                         toolId = request.toolId,
                         status = if (exec.success) ToolCallStatus.SUCCEEDED else ToolCallStatus.FAILED,
-                        structuredOutput = mapOf("stdout" to exec.stdout, "stderr" to exec.stderr, "cwd" to safeCwd, "linuxEnv" to linuxMode.label),
+                        structuredOutput = mapOf(
+                            "stdout" to exec.stdout,
+                            "stderr" to exec.stderr,
+                            "cwd" to safeCwd,
+                            "linuxEnv" to linuxMode.label,
+                            "terminalSessionId" to exec.terminalSessionId
+                        ),
                         humanReadableSummary = if (exec.success) {
-                            "Command `${argList.joinToString(" ")}` [${linuxMode.label}] exited 0 (${exec.durationMs}ms)."
+                            "Command `${argList.joinToString(" ")}` [${linuxMode.label} · ${exec.terminalSessionId}] exited 0 (${exec.durationMs}ms)."
                         } else {
-                            "Command `${argList.joinToString(" ")}` [${linuxMode.label}] failed (exit ${exec.exitCode}): ${exec.stderr.take(180)}"
+                            "Command `${argList.joinToString(" ")}` [${linuxMode.label} · ${exec.terminalSessionId}] failed (exit ${exec.exitCode}): ${exec.stderr.take(180)}"
                         },
                         exitCode = exec.exitCode,
                         durationMs = exec.durationMs,
                         errorCode = if (exec.success) null else "COMMAND_FAILED",
                         diagnostics = exec.stderr.takeIf { it.isNotBlank() },
-                        verificationResult = VerificationResult(exec.success, "Exit code ${exec.exitCode} observed via ${linuxMode.label}")
+                        verificationResult = VerificationResult(exec.success, "Exit code ${exec.exitCode} observed in session ${exec.terminalSessionId}")
                     )
                 }
             }

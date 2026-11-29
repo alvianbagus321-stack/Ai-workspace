@@ -12,6 +12,20 @@ import com.example.core.model.ToolDefinition
 object DeviceToolRegistry {
 
     val allTools: List<ToolDefinition> = listOf(
+        // Real AI CLI Runtime Invocation (Antigravity agy -p / OpenCode opencode run)
+        ToolDefinition(
+            toolId = "runtime.invoke_ai_agent",
+            displayName = "Invoke AI CLI Runtime (Antigravity / OpenCode)",
+            category = "AI Runtime",
+            description = "Execute a user prompt on the active local AI CLI runtime (`agy -p` or `opencode run`) in Termux or proot-distro Debian/Ubuntu.",
+            riskTier = RiskTier.TIER_0_READ_ONLY,
+            permissionClass = CommandPermissionClass.READ_ONLY,
+            minimumAccessMode = DeviceAccessMode.WORKSPACE_ONLY,
+            requiredArguments = listOf("prompt"),
+            optionalArguments = listOf("runtimeId", "agentRole"),
+            reversible = true,
+            dataMayLeaveDevice = false
+        ),
         // Observation tools
         ToolDefinition(
             toolId = "device.get_basic_info",

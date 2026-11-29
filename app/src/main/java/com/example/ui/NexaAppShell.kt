@@ -162,7 +162,7 @@ fun NexaAppRoot(viewModel: NexaViewModel) {
             }
         }
 
-        val showOnboarding = settings.isHydrated && (!settings.onboardingCompleted || showSetupWizardManually)
+        val showOnboarding = settings.isHydrated && showSetupWizardManually
 
         if (!settings.isHydrated) {
             Box(modifier = Modifier.fillMaxSize()) {
@@ -260,7 +260,7 @@ fun NexaAppRoot(viewModel: NexaViewModel) {
                     contentAlignment = Alignment.TopCenter
                 ) {
                     val activeWorkspace = openWorkspaceId?.let { id -> workspaces.firstOrNull { it.id == id } }
-                    val bottomDockPadding = if (isExpandedWidth || activeWorkspace != null) 20.dp else 108.dp
+                    val bottomDockPadding = if (isExpandedWidth || activeWorkspace != null) NexaSpacing.mdPlus else NexaSpacing.dockClearance
 
                     Column(
                         modifier = Modifier
