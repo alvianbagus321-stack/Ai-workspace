@@ -1,6 +1,10 @@
 package com.example.ui.screens
 
+import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -23,7 +27,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
@@ -31,9 +34,11 @@ import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.Save
-import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material.icons.outlined.SmartToy
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -56,12 +61,24 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.core.database.AgentEntity
 import com.example.core.database.AgentMessageEntity
+import com.example.core.database.ChatSessionEntity
+import com.example.core.database.ExternalToolEntity
 import com.example.core.database.TaskEntity
 import com.example.core.database.WorkspaceEntity
+import com.example.core.model.AgentPermissionPreset
+import com.example.core.model.TaskPriority
 import com.example.core.model.TaskStatus
+import com.example.device.AttachmentKind
+import com.example.device.ChatAttachmentItem
 import com.example.device.WorkspaceFileNode
+import com.example.orchestration.AgentHandoffPackage
 import com.example.orchestration.OrchestrationRunState
+import com.example.orchestration.PlanVersionSnapshot
+import com.example.orchestration.SteeringInstructionRecord
+import com.example.orchestration.SteeringType
+import com.example.orchestration.WorkspaceCheckpointSnapshot
 import com.example.ui.ConsoleCommandRecord
 import com.example.ui.WorkspaceFileEditorState
 import com.example.ui.components.BentoTile
@@ -86,14 +103,53 @@ import com.example.ui.theme.TerminalDiffDelText
 @Composable
 fun WorkspaceDetailScreen(
     workspace: WorkspaceEntity,
+    allWorkspaces: List<WorkspaceEntity> = listOf(workspace),
+    sessions: List<ChatSessionEntity> = emptyList(),
+    activeSession: ChatSessionEntity? = null,
+    availableAgents: List<AgentEntity> = emptyList(),
+    externalTools: List<ExternalToolEntity> = emptyList(),
     messages: List<AgentMessageEntity>,
     tasks: List<TaskEntity>,
     files: List<WorkspaceFileNode>,
     editorState: WorkspaceFileEditorState,
     consoleHistory: List<ConsoleCommandRecord>,
     runState: OrchestrationRunState,
+    steeringRecords: List<SteeringInstructionRecord> = emptyList(),
+    planVersions: List<PlanVersionSnapshot> = emptyList(),
+    activeConstraints: List<String> = emptyList(),
+    agentHandoffs: List<AgentHandoffPackage> = emptyList(),
+    latestCheckpoint: WorkspaceCheckpointSnapshot? = null,
+    pendingRollbackConfirmation: SteeringInstructionRecord? = null,
+    pendingAttachments: List<ChatAttachmentItem> = emptyList(),
+    recentAttachments: List<ChatAttachmentItem> = emptyList(),
+    attachmentError: String? = null,
+    onAddUriAttachments: (List<Uri>, AttachmentKind) -> Unit = { _, _ -> },
+    onAddFolderUriAttachment: (Uri) -> Unit = {},
+    onAddWorkspaceFileAttachment: (WorkspaceFileNode) -> Unit = {},
+    onAddRecentAttachment: (ChatAttachmentItem) -> Unit = {},
+    onRemovePendingAttachment: (String) -> Unit = {},
+    onClearAttachmentError: () -> Unit = {},
+    permissionPreset: AgentPermissionPreset = AgentPermissionPreset.ASK_PERMISSION,
+    onSelectPermissionPreset: (AgentPermissionPreset) -> Unit = {},
+    onSelectWorkspace: (String) -> Unit = {},
+    onSelectSession: (String) -> Unit = {},
+    onCreateSession: (title: String, selectedAgent: AgentEntity?) -> Unit = { _, _ -> },
+    onDeleteSession: (String) -> Unit = {},
+    onSelectSessionAgent: (AgentEntity?) -> Unit = {},
+    onInstallMcpTemplate: (McpServerTemplate, String) -> Unit = { _, _ -> },
+    onAddCustomMcp: (name: String, binary: String, args: String, envVar: String, description: String) -> Unit = { _, _, _, _, _ -> },
+    onToggleMcpEnabled: (String, Boolean) -> Unit = { _, _ -> },
+    onDeleteMcpTool: (ExternalToolEntity) -> Unit = {},
+    onClearChat: () -> Unit = {},
+    onDeleteTask: (String) -> Unit = {},
     onBack: () -> Unit,
     onSubmitGoal: (String) -> Unit,
+    onSubmitSteering: (instruction: String, explicitType: SteeringType?, priority: TaskPriority, targetAgent: AgentEntity?) -> Unit = { _, _, _, _ -> },
+    onPauseRun: () -> Unit = {},
+    onResumeRun: () -> Unit = {},
+    onCancelCurrentOperation: () -> Unit = {},
+    onConfirmRollback: () -> Unit = {},
+    onDismissRollback: () -> Unit = {},
     onRunSafeCalculatorExample: () -> Unit,
     onStopAll: () -> Unit,
     onRefreshFiles: () -> Unit,
@@ -112,7 +168,78 @@ fun WorkspaceDetailScreen(
     }
 
     var selectedTab by remember { mutableIntStateOf(0) }
-    val tabs = listOf("Chat", "Tasks (${tasks.size})", "Files", "Console")
+    var showClearChatConfirm by remember { mutableStateOf(false) }
+    var showNewSessionDialog by remember { mutableStateOf(false) }
+    var showSwitchProjectDialog by remember { mutableStateOf(false) }
+    var showPlanSheet by remember { mutableStateOf(false) }
+    var showAgentControlsSheet by remember { mutableStateOf(false) }
+    var showAttachmentSheet by remember { mutableStateOf(false) }
+
+    // Composer state lifted here so AgentWorkspaceControlSheet can also prefill or trigger steering seamlessly
+    var chatPrompt by remember { mutableStateOf("") }
+    var isSteeringModeForced by remember { mutableStateOf(false) }
+    var selectedSteeringType by remember { mutableStateOf<SteeringType?>(null) }
+    var selectedTargetAgent by remember(availableAgents) {
+        mutableStateOf(availableAgents.firstOrNull())
+    }
+
+    // Android Storage Access Framework & Photo Picker Launchers (Zero broad storage permissions)
+    val filesPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            onAddUriAttachments(uris, AttachmentKind.FILE)
+        }
+    }
+
+    val photosPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            onAddUriAttachments(uris, AttachmentKind.PHOTO)
+        }
+    }
+
+    val videosPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            onAddUriAttachments(uris, AttachmentKind.VIDEO)
+        }
+    }
+
+    val folderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            onAddFolderUriAttachment(treeUri)
+        }
+    }
+
+    val enabledMcpTools = remember(externalTools) {
+        externalTools.filter {
+            it.enabled && (it.category.contains("MCP", ignoreCase = true) || it.slug.endsWith("-mcp"))
+        }
+    }
+    val mcpCount = enabledMcpTools.size
+    val workspacePlanVersions = remember(planVersions, workspace.id) {
+        planVersions.filter { it.workspaceId == workspace.id }.sortedBy { it.versionNumber }
+    }
+    val workspaceSteeringRecords = remember(steeringRecords, workspace.id) {
+        steeringRecords.filter { it.workspaceId == workspace.id }
+    }
+    val workspaceHandoffs = remember(agentHandoffs, workspace.id) {
+        agentHandoffs.filter { it.workspaceId == workspace.id }
+    }
+    val latestPlanVersionNum = workspacePlanVersions.lastOrNull()?.versionNumber ?: runState.currentPlanVersion
+
+    val selectedSessionAgent = remember(activeSession?.selectedAgentId, availableAgents) {
+        activeSession?.selectedAgentId?.let { id -> availableAgents.firstOrNull { it.id == id } }
+    }
+    val activeAgentName = selectedSessionAgent?.name ?: "Atlas Coordinator"
+    val activeAgentRole = selectedSessionAgent?.role ?: "Auto Squad"
+
+    val tabs = listOf("Chat", "MCP ($mcpCount)", "Files", "Plan (${tasks.size})", "Console")
 
     Column(
         modifier = Modifier
@@ -122,7 +249,7 @@ fun WorkspaceDetailScreen(
                 bottom = contentPadding.calculateBottomPadding()
             )
     ) {
-        // Tactile Top Header with Circular Back Glass Button
+        // 1. Project Header with Project Name, Directory Info & Menu / Controls Button
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -137,34 +264,61 @@ fun WorkspaceDetailScreen(
                 size = 46.dp,
                 modifier = Modifier.testTag("workspace_back_button")
             )
-            Column(modifier = Modifier.weight(1f)) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(NexaRadius.sm))
+                    .clickable(enabled = allWorkspaces.size > 1) { showSwitchProjectDialog = true }
+                    .padding(vertical = 2.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = workspace.name,
+                        style = MaterialTheme.typography.titleLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (allWorkspaces.size > 1) {
+                        Text(
+                            text = "▾",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
                 Text(
-                    text = workspace.name,
-                    style = MaterialTheme.typography.titleLarge,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = workspace.rootPath.substringAfterLast("/"),
+                    text = workspace.rootPath,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            if (runState.isRunning) {
+            if (selectedTab == 0 && (messages.isNotEmpty() || sessions.size > 1) && !runState.isRunning) {
                 TactileGlassCircleButton(
-                    icon = Icons.Outlined.PowerSettingsNew,
-                    contentDescription = "Stop",
-                    onClick = onStopAll,
-                    size = 46.dp,
-                    active = true,
+                    icon = Icons.Outlined.DeleteOutline,
+                    contentDescription = "Hapus / Bersihkan Sesi Chat",
+                    onClick = { showClearChatConfirm = true },
+                    size = 44.dp,
                     tint = LocalNexaColors.current.danger,
-                    accentColor = LocalNexaColors.current.danger
+                    accentColor = LocalNexaColors.current.danger,
+                    modifier = Modifier.testTag("workspace_clear_chat_button")
                 )
             }
+            TactileGlassCircleButton(
+                icon = Icons.Outlined.Tune,
+                contentDescription = "Menu Agent, Steering & Pengaturan Project",
+                onClick = { showAgentControlsSheet = true },
+                size = 44.dp,
+                active = runState.isRunning || activeConstraints.isNotEmpty(),
+                modifier = Modifier.testTag("workspace_agent_controls_menu_button")
+            )
         }
 
+        // 2. Simple Primary Navigation
         Box(modifier = Modifier.padding(horizontal = NexaSpacing.md, vertical = NexaSpacing.xs)) {
             SegmentedCapsuleBar(
                 labels = tabs,
@@ -176,12 +330,55 @@ fun WorkspaceDetailScreen(
 
         when (selectedTab) {
             0 -> WorkspaceChatTab(
+                workspace = workspace,
+                activeSession = activeSession,
+                activeAgentName = activeAgentName,
+                activeAgentRole = activeAgentRole,
+                enabledMcpTools = enabledMcpTools,
                 messages = messages,
                 runState = runState,
+                steeringRecords = workspaceSteeringRecords,
+                latestPlanVersionNumber = latestPlanVersionNum,
+                activeConstraintsCount = activeConstraints.size,
+                prompt = chatPrompt,
+                onPromptChange = { chatPrompt = it },
+                pendingAttachments = pendingAttachments,
+                attachmentError = attachmentError,
+                onRemoveAttachment = onRemovePendingAttachment,
+                onDismissAttachmentError = onClearAttachmentError,
+                onOpenAttachmentSheet = { showAttachmentSheet = true },
+                onOpenAgentControlSheet = { showAgentControlsSheet = true },
+                onOpenPlanSheet = { showPlanSheet = true },
+                isSteeringModeForced = isSteeringModeForced,
+                selectedSteeringType = selectedSteeringType,
+                onClearSteeringMode = {
+                    isSteeringModeForced = false
+                    selectedSteeringType = null
+                },
+                selectedTargetAgent = selectedTargetAgent,
                 onSubmitGoal = onSubmitGoal,
-                onRunSafeCalculatorExample = onRunSafeCalculatorExample
+                onSubmitSteering = onSubmitSteering,
+                onStopOrCancelRun = {
+                    if (runState.isRunning) {
+                        onCancelCurrentOperation()
+                    } else {
+                        onStopAll()
+                    }
+                }
             )
-            1 -> WorkspaceTasksTab(tasks = tasks)
+            1 -> WorkspaceMcpTab(
+                workspaceName = workspace.name,
+                workspaceRootPath = workspace.rootPath,
+                externalTools = externalTools,
+                onInstallMcpTemplate = onInstallMcpTemplate,
+                onAddCustomMcp = onAddCustomMcp,
+                onToggleToolEnabled = onToggleMcpEnabled,
+                onDeleteTool = onDeleteMcpTool,
+                onUseMcpInChat = { samplePrompt ->
+                    selectedTab = 0
+                    onSubmitGoal(samplePrompt)
+                }
+            )
             2 -> WorkspaceFilesTab(
                 files = files,
                 editorState = editorState,
@@ -191,56 +388,309 @@ fun WorkspaceDetailScreen(
                 onRequestDeleteFile = onRequestDeleteFile,
                 onCreateFile = onCreateFile
             )
-            3 -> WorkspaceConsoleTab(
+            3 -> WorkspaceTasksTab(
+                tasks = tasks,
+                planVersions = workspacePlanVersions,
+                activeConstraints = activeConstraints,
+                steeringRecords = workspaceSteeringRecords,
+                handoffs = workspaceHandoffs,
+                onDeleteTask = onDeleteTask
+            )
+            4 -> WorkspaceConsoleTab(
                 workspaceRoot = workspace.rootPath,
                 history = consoleHistory,
                 onRunCommand = onRunConsoleCommand
             )
         }
     }
+
+    // Bottom Sheet 1: Comprehensive Agent Status, Squad, Plan, Steering & Permission Controls
+    if (showAgentControlsSheet) {
+        AgentWorkspaceControlSheet(
+            activeAgentName = activeAgentName,
+            activeAgentRole = activeAgentRole,
+            sessions = sessions,
+            activeSession = activeSession,
+            availableAgents = availableAgents,
+            enabledMcpTools = enabledMcpTools,
+            mcpCount = mcpCount,
+            runState = runState,
+            planVersions = workspacePlanVersions,
+            activeConstraints = activeConstraints,
+            steeringRecords = workspaceSteeringRecords,
+            handoffs = workspaceHandoffs,
+            permissionPreset = permissionPreset,
+            onSelectPermissionPreset = onSelectPermissionPreset,
+            onSelectSession = onSelectSession,
+            onOpenNewSessionDialog = { showNewSessionDialog = true },
+            onSelectSessionAgent = onSelectSessionAgent,
+            onPauseRun = onPauseRun,
+            onResumeRun = onResumeRun,
+            onStopRun = onStopAll,
+            onCancelCurrentOperation = onCancelCurrentOperation,
+            onTriggerSteeringAction = { type, instruction, targetAgent ->
+                selectedTab = 0
+                if (runState.isRunning) {
+                    onSubmitSteering(instruction, type, TaskPriority.HIGH, targetAgent)
+                } else {
+                    isSteeringModeForced = true
+                    selectedSteeringType = type
+                    if (targetAgent != null) {
+                        selectedTargetAgent = targetAgent
+                    }
+                    chatPrompt = instruction
+                }
+            },
+            onAuditFolderProject = {
+                selectedTab = 0
+                onSubmitGoal("Inspect project files, check bridge capabilities, and prepare a status review.")
+            },
+            onRunSafeCalculatorExample = {
+                selectedTab = 0
+                onRunSafeCalculatorExample()
+            },
+            onOpenMcpTab = { selectedTab = 1 },
+            onOpenFullPlanSheet = { showPlanSheet = true },
+            onDismiss = { showAgentControlsSheet = false }
+        )
+    }
+
+    // Bottom Sheet 2: Attachment Picker Bottom Sheet (Files, Photos, Videos, Folders, Workspace Files, Recent Files)
+    if (showAttachmentSheet) {
+        AttachmentPickerBottomSheet(
+            workspaceName = workspace.name,
+            workspaceFiles = files,
+            recentAttachments = recentAttachments,
+            onPickSafFiles = {
+                filesPickerLauncher.launch(arrayOf("*/*"))
+            },
+            onPickPhotos = {
+                photosPickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            },
+            onPickVideos = {
+                videosPickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                )
+            },
+            onPickSafFolder = {
+                folderPickerLauncher.launch(null)
+            },
+            onAttachWorkspaceFile = { node ->
+                onAddWorkspaceFileAttachment(node)
+            },
+            onAttachRecentFile = { item ->
+                onAddRecentAttachment(item)
+            },
+            onDismiss = { showAttachmentSheet = false }
+        )
+    }
+
+    if (showPlanSheet) {
+        PlanVersionModalBottomSheet(
+            planVersions = workspacePlanVersions,
+            activeConstraints = activeConstraints,
+            steeringRecords = workspaceSteeringRecords,
+            handoffs = workspaceHandoffs,
+            onDismiss = { showPlanSheet = false }
+        )
+    }
+
+    if (pendingRollbackConfirmation != null) {
+        RollbackCheckpointConfirmationDialog(
+            pendingRecord = pendingRollbackConfirmation,
+            latestCheckpoint = latestCheckpoint,
+            onConfirm = onConfirmRollback,
+            onDismiss = onDismissRollback
+        )
+    }
+
+    if (showNewSessionDialog) {
+        var sessionTitle by remember { mutableStateOf("") }
+        var chosenAgent by remember { mutableStateOf<AgentEntity?>(null) }
+
+        AlertDialog(
+            onDismissRequest = { showNewSessionDialog = false },
+            title = { Text("Buat Sesi Chat Baru") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(NexaSpacing.xs)) {
+                    Text(
+                        text = "Sesi chat baru di folder '${workspace.name}'. Kamu bebas memilih Agent spesifik atau seluruh Squad.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = sessionTitle,
+                        onValueChange = { sessionTitle = it },
+                        label = { Text("Nama Sesi (opsional, misal: Setup MCP GitHub)") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("new_session_title_input")
+                    )
+                    Text("Pilih Agent / Bot untuk Sesi Ini:", style = MaterialTheme.typography.labelLarge)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        item {
+                            FilterChip(
+                                selected = chosenAgent == null,
+                                onClick = { chosenAgent = null },
+                                label = { Text("Auto (Semua Squad)") }
+                            )
+                        }
+                        items(availableAgents, key = { it.id }) { agent ->
+                            FilterChip(
+                                selected = chosenAgent?.id == agent.id,
+                                onClick = { chosenAgent = agent },
+                                label = { Text("${agent.name} · ${agent.role}") }
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onCreateSession(sessionTitle, chosenAgent)
+                        showNewSessionDialog = false
+                    },
+                    modifier = Modifier.testTag("confirm_create_session_button")
+                ) {
+                    Text("Buat Sesi")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNewSessionDialog = false }) { Text("Batal") }
+            }
+        )
+    }
+
+    if (showSwitchProjectDialog) {
+        AlertDialog(
+            onDismissRequest = { showSwitchProjectDialog = false },
+            title = { Text("Pilih Project Direktori") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(NexaSpacing.xs)) {
+                    allWorkspaces.forEach { ws ->
+                        Surface(
+                            shape = RoundedCornerShape(NexaRadius.md),
+                            color = if (ws.id == workspace.id) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(NexaRadius.md))
+                                .clickable {
+                                    onSelectWorkspace(ws.id)
+                                    showSwitchProjectDialog = false
+                                }
+                        ) {
+                            Column(modifier = Modifier.padding(NexaSpacing.sm)) {
+                                Text(ws.name, style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    text = ws.rootPath,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSwitchProjectDialog = false }) { Text("Tutup") }
+            }
+        )
+    }
+
+    if (showClearChatConfirm) {
+        val currentSessionTitle = activeSession?.title ?: "Sesi Ini"
+        AlertDialog(
+            onDismissRequest = { showClearChatConfirm = false },
+            title = { Text("Hapus / Bersihkan Sesi '$currentSessionTitle'?") },
+            text = {
+                Text("Kamu bisa membersihkan isi pesan di '$currentSessionTitle' atau menghapus sesi chat ini. File project sama sekali tidak terpengaruh.")
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (sessions.size > 1 && activeSession != null) {
+                        OutlinedButton(
+                            onClick = {
+                                onDeleteSession(activeSession.id)
+                                showClearChatConfirm = false
+                            },
+                            modifier = Modifier.testTag("confirm_delete_session_button")
+                        ) {
+                            Text("Hapus Sesi")
+                        }
+                    }
+                    Button(
+                        onClick = {
+                            onClearChat()
+                            showClearChatConfirm = false
+                        },
+                        modifier = Modifier.testTag("confirm_clear_chat_button")
+                    ) {
+                        Text("Bersihkan Pesan")
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearChatConfirm = false }) { Text("Batal") }
+            }
+        )
+    }
 }
 
 @Composable
 private fun WorkspaceChatTab(
+    workspace: WorkspaceEntity,
+    activeSession: ChatSessionEntity?,
+    activeAgentName: String,
+    activeAgentRole: String,
+    enabledMcpTools: List<ExternalToolEntity>,
     messages: List<AgentMessageEntity>,
     runState: OrchestrationRunState,
+    steeringRecords: List<SteeringInstructionRecord>,
+    latestPlanVersionNumber: Int,
+    activeConstraintsCount: Int,
+    prompt: String,
+    onPromptChange: (String) -> Unit,
+    pendingAttachments: List<ChatAttachmentItem>,
+    attachmentError: String?,
+    onRemoveAttachment: (String) -> Unit,
+    onDismissAttachmentError: () -> Unit,
+    onOpenAttachmentSheet: () -> Unit,
+    onOpenAgentControlSheet: () -> Unit,
+    onOpenPlanSheet: () -> Unit,
+    isSteeringModeForced: Boolean,
+    selectedSteeringType: SteeringType?,
+    onClearSteeringMode: () -> Unit,
+    selectedTargetAgent: AgentEntity?,
     onSubmitGoal: (String) -> Unit,
-    onRunSafeCalculatorExample: () -> Unit
+    onSubmitSteering: (instruction: String, explicitType: SteeringType?, priority: TaskPriority, targetAgent: AgentEntity?) -> Unit,
+    onStopOrCancelRun: () -> Unit
 ) {
-    val nexaColors = LocalNexaColors.current
-    var prompt by remember { mutableStateOf("") }
-
     Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = NexaSpacing.md, vertical = NexaSpacing.xs),
-        verticalArrangement = Arrangement.spacedBy(NexaSpacing.sm)
+        verticalArrangement = Arrangement.spacedBy(NexaSpacing.xs)
     ) {
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(NexaSpacing.xs)) {
-            item {
-                OutlinedButton(
-                    onClick = { onSubmitGoal("Inspect project files, check bridge capabilities, and prepare a status review.") },
-                    shape = RoundedCornerShape(NexaRadius.pill),
-                    modifier = Modifier
-                        .defaultMinSize(minHeight = 44.dp)
-                        .testTag("preset_goal_audit")
-                ) {
-                    Text("Run Project Audit", maxLines = 1)
-                }
-            }
-            item {
-                OutlinedButton(
-                    onClick = onRunSafeCalculatorExample,
-                    shape = RoundedCornerShape(NexaRadius.pill),
-                    modifier = Modifier
-                        .defaultMinSize(minHeight = 44.dp)
-                        .testTag("preset_goal_calculator")
-                ) {
-                    Text("Safe Calculator Flow", maxLines = 1)
-                }
-            }
-        }
+        // 1. Compact Single-Bar Agent Status Indicator (e.g., "● Atlas Coordinator · Ready · Plan v1")
+        CompactAgentStatusBar(
+            activeAgentName = activeAgentName,
+            activeAgentRole = activeAgentRole,
+            sessionTitle = activeSession?.title ?: "Sesi Utama",
+            runState = runState,
+            enabledMcpTools = enabledMcpTools,
+            latestPlanVersionNumber = latestPlanVersionNumber,
+            activeConstraintsCount = activeConstraintsCount,
+            onOpenControlSheet = onOpenAgentControlSheet,
+            onOpenPlanSheet = onOpenPlanSheet
+        )
 
+        // 2. Primary Conversation Area
         LazyColumn(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(NexaSpacing.sm)
@@ -249,104 +699,52 @@ private fun WorkspaceChatTab(
                 item {
                     BentoTile(modifier = Modifier.fillMaxWidth()) {
                         EmptyStatePanel(
-                            icon = Icons.Outlined.Terminal,
-                            title = "Coordinator Ready",
-                            message = "Delegate a goal below. Tasks, dependencies, tool calls, and verification evidence are persisted on the workspace message bus."
+                            icon = Icons.Outlined.SmartToy,
+                            title = "$activeAgentName Siap",
+                            message = "Ketik tugas di bawah atau tekan '+' untuk melampirkan file, foto, video, atau folder project. Tekan bar status di atas untuk mengatur agent, steering, plan, atau permission."
                         )
                     }
                 }
             }
             items(messages, key = { it.id }) { msg ->
-                val isUser = msg.senderRole == "USER"
-                val roleAccent = when (msg.senderRole) {
-                    "USER" -> MaterialTheme.colorScheme.primary
-                    "COORDINATOR" -> MaterialTheme.colorScheme.secondary
-                    "WORKER" -> nexaColors.success
-                    else -> nexaColors.warning
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(NexaRadius.md))
-                        .background(
-                            if (isUser) MaterialTheme.colorScheme.surfaceContainerHigh
-                            else MaterialTheme.colorScheme.surface
-                        )
-                        .padding(NexaSpacing.md),
-                    horizontalArrangement = Arrangement.spacedBy(NexaSpacing.sm)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .width(3.dp)
-                            .height(34.dp)
-                            .background(roleAccent, RoundedCornerShape(2.dp))
-                    )
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = msg.senderLabel,
-                                style = MaterialTheme.typography.titleSmall,
-                                color = roleAccent
-                            )
-                            Text(
-                                text = msg.messageType.replace("_", " ").lowercase(),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Text(
-                            text = msg.content,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                    }
-                }
+                ChatAndSteeringMessageItem(
+                    msg = msg,
+                    steeringRecords = steeringRecords,
+                    onOpenPlanSheet = onOpenPlanSheet
+                )
             }
         }
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(NexaSpacing.xs)
-        ) {
-            OutlinedTextField(
-                value = prompt,
-                onValueChange = { prompt = it },
-                placeholder = { Text("Delegate a goal to the Coordinator...") },
-                shape = RoundedCornerShape(NexaRadius.lg),
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("coordinator_goal_input"),
-                maxLines = 3
-            )
-            Button(
-                onClick = {
-                    if (prompt.isNotBlank()) {
-                        onSubmitGoal(prompt)
-                        prompt = ""
-                    }
-                },
-                enabled = !runState.isRunning && prompt.isNotBlank(),
-                shape = RoundedCornerShape(NexaRadius.pill),
-                modifier = Modifier
-                    .defaultMinSize(minWidth = 54.dp, minHeight = 54.dp)
-                    .testTag("send_goal_button")
-            ) {
-                Icon(Icons.AutoMirrored.Outlined.Send, contentDescription = "Send goal")
-            }
-        }
+        // 3. Composer with Attachment ("+") & Send / Stop
+        PrecisionAttachmentComposerBar(
+            prompt = prompt,
+            onPromptChange = onPromptChange,
+            pendingAttachments = pendingAttachments,
+            attachmentError = attachmentError,
+            onRemoveAttachment = onRemoveAttachment,
+            onDismissAttachmentError = onDismissAttachmentError,
+            onOpenAttachmentSheet = onOpenAttachmentSheet,
+            runState = runState,
+            isSteeringModeForced = isSteeringModeForced,
+            selectedSteeringType = selectedSteeringType,
+            onClearSteeringMode = onClearSteeringMode,
+            selectedTargetAgent = selectedTargetAgent,
+            onSubmitGoal = onSubmitGoal,
+            onSubmitSteering = onSubmitSteering,
+            onStopOrCancelRun = onStopOrCancelRun
+        )
     }
 }
 
 @Composable
-private fun WorkspaceTasksTab(tasks: List<TaskEntity>) {
+private fun WorkspaceTasksTab(
+    tasks: List<TaskEntity>,
+    planVersions: List<PlanVersionSnapshot>,
+    activeConstraints: List<String>,
+    steeringRecords: List<SteeringInstructionRecord>,
+    handoffs: List<AgentHandoffPackage>,
+    onDeleteTask: (String) -> Unit
+) {
     val nexaColors = LocalNexaColors.current
     val completedCount = tasks.count { it.status == TaskStatus.COMPLETED.name }
     val rawProgress = if (tasks.isEmpty()) 0f else completedCount.toFloat() / tasks.size.toFloat()
@@ -361,13 +759,21 @@ private fun WorkspaceTasksTab(tasks: List<TaskEntity>) {
             .padding(horizontal = NexaSpacing.md, vertical = NexaSpacing.xs),
         verticalArrangement = Arrangement.spacedBy(NexaSpacing.sm)
     ) {
+        item {
+            PlanVersionHistorySection(
+                planVersions = planVersions,
+                activeConstraints = activeConstraints,
+                steeringRecords = steeringRecords,
+                handoffs = handoffs
+            )
+        }
         if (tasks.isEmpty()) {
             item {
                 BentoTile(modifier = Modifier.fillMaxWidth()) {
                     EmptyStatePanel(
                         icon = Icons.Outlined.Description,
                         title = "No Tasks Created",
-                        message = "Tasks generated by the Coordinator with dependencies and review status appear here."
+                        message = "Tasks generated by the Coordinator with dependencies, steering changes, and review status appear here."
                     )
                 }
             }
@@ -428,6 +834,19 @@ private fun WorkspaceTasksTab(tasks: List<TaskEntity>) {
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 StatusDotLabel(label = task.status.lowercase(), color = statusColor)
+                                IconButton(
+                                    onClick = { onDeleteTask(task.id) },
+                                    modifier = Modifier
+                                        .defaultMinSize(minWidth = NexaTouchTarget.minSize, minHeight = NexaTouchTarget.minSize)
+                                        .testTag("delete_task_${task.id}")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.DeleteOutline,
+                                        contentDescription = "Delete task ${task.title}",
+                                        tint = nexaColors.danger,
+                                        modifier = Modifier.size(NexaIconSize.sm)
+                                    )
+                                }
                             }
                             Text(
                                 text = "${task.assignedAgentName ?: "Unassigned"}${if (task.dependencyIdsCsv.isNotBlank()) " · deps: ${task.dependencyIdsCsv}" else ""}",

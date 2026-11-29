@@ -24,10 +24,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Archive
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.DriveFolderUpload
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -64,11 +66,13 @@ fun WorkspacesScreen(
     onCreateWorkspace: (name: String, instructions: String, teamId: String?) -> Unit,
     onImportSafFolder: (WorkspaceEntity, Uri) -> Unit,
     onArchiveWorkspace: (String) -> Unit,
+    onDeleteWorkspace: (WorkspaceEntity) -> Unit,
     contentPadding: PaddingValues
 ) {
     val nexaColors = LocalNexaColors.current
     var showCreateDialog by remember { mutableStateOf(false) }
     var safTargetWorkspace by remember { mutableStateOf<WorkspaceEntity?>(null) }
+    var workspacePendingDelete by remember { mutableStateOf<WorkspaceEntity?>(null) }
 
     val safLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
@@ -188,7 +192,7 @@ fun WorkspacesScreen(
                                 .weight(1f)
                                 .defaultMinSize(minHeight = NexaTouchTarget.minSize)
                         ) {
-                            Text("Open Workspace")
+                            Text("Open Chat & Files", maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Spacer(Modifier.width(6.dp))
                             Icon(
                                 imageVector = Icons.AutoMirrored.Outlined.ArrowForward,
@@ -211,6 +215,15 @@ fun WorkspacesScreen(
                             contentDescription = "Archive workspace",
                             onClick = { onArchiveWorkspace(primary.id) },
                             size = 48.dp
+                        )
+                        TactileGlassCircleButton(
+                            icon = Icons.Outlined.DeleteOutline,
+                            contentDescription = "Delete workspace permanently",
+                            onClick = { workspacePendingDelete = primary },
+                            size = 48.dp,
+                            tint = nexaColors.danger,
+                            accentColor = nexaColors.danger,
+                            modifier = Modifier.testTag("delete_workspace_${primary.id}")
                         )
                     }
                 }
@@ -284,14 +297,23 @@ fun WorkspacesScreen(
                                             safTargetWorkspace = ws
                                             safLauncher.launch(null)
                                         },
-                                        size = 42.dp,
+                                        size = 40.dp,
                                         modifier = Modifier.testTag("import_saf_${ws.id}")
                                     )
                                     TactileGlassCircleButton(
                                         icon = Icons.Outlined.Archive,
                                         contentDescription = "Archive workspace",
                                         onClick = { onArchiveWorkspace(ws.id) },
-                                        size = 42.dp
+                                        size = 40.dp
+                                    )
+                                    TactileGlassCircleButton(
+                                        icon = Icons.Outlined.DeleteOutline,
+                                        contentDescription = "Delete workspace permanently",
+                                        onClick = { workspacePendingDelete = ws },
+                                        size = 40.dp,
+                                        tint = nexaColors.danger,
+                                        accentColor = nexaColors.danger,
+                                        modifier = Modifier.testTag("delete_workspace_${ws.id}")
                                     )
                                 }
                             }
@@ -352,6 +374,38 @@ fun WorkspacesScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showCreateDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    workspacePendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { workspacePendingDelete = null },
+            title = { Text("Delete Project Permanently?") },
+            text = {
+                Text(
+                    "Project '${target.name}', its agent chat history, tasks, and local folder files will be permanently deleted. This cannot be undone."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteWorkspace(target)
+                        workspacePendingDelete = null
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = nexaColors.danger,
+                        contentColor = nexaColors.onDanger
+                    ),
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = NexaTouchTarget.minSize)
+                        .testTag("confirm_delete_workspace_button")
+                ) {
+                    Text("Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { workspacePendingDelete = null }) { Text("Cancel") }
             }
         )
     }

@@ -111,12 +111,27 @@ data class TaskEntity(
 )
 
 @Entity(
+    tableName = "chat_sessions",
+    indices = [Index("workspaceId"), Index("updatedAt")]
+)
+data class ChatSessionEntity(
+    @PrimaryKey val id: String,
+    val workspaceId: String,
+    val title: String,
+    val selectedAgentId: String? = null, // null = Auto Squad Coordinator
+    val selectedAgentName: String = "Auto (Squad Coordinator)",
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
     tableName = "agent_messages",
-    indices = [Index("workspaceId"), Index("taskId"), Index("timestamp")]
+    indices = [Index("workspaceId"), Index("sessionId"), Index("taskId"), Index("timestamp")]
 )
 data class AgentMessageEntity(
     @PrimaryKey val id: String,
     val workspaceId: String,
+    val sessionId: String = "session_default",
     val taskId: String? = null,
     val senderAgentId: String,
     val senderLabel: String,

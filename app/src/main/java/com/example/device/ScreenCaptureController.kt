@@ -77,12 +77,14 @@ object ScreenCaptureController {
         stopActiveCaptureSession(context)
 
         try {
+            val foregroundReady = NexaCaptureForegroundService.prepareStartSignal()
             ContextCompat.startForegroundService(context, NexaCaptureForegroundService.createStartIntent(context))
             _state.value = _state.value.copy(
                 sessionActive = true,
-                statusMessage = "Screen capture active — acquiring single frame...",
+                statusMessage = "Screen capture active — preparing Android 14 foreground service...",
                 lastError = null
             )
+            withTimeoutOrNull(3_000L) { foregroundReady.await() }
 
             val manager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             val projection = manager.getMediaProjection(resultCode, resultData)

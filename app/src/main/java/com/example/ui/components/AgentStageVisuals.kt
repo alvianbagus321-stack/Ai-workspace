@@ -4,9 +4,11 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,10 +22,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -35,6 +39,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -300,15 +306,18 @@ fun OrchestrationCoreStage(
  * Tactile dark modular Bento Tile with subtle overhead light bevel and crisp surface contrast.
  * Used to compose asymmetric spatial dashboards instead of monotonous full-width lists.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun BentoTile(
     modifier: Modifier = Modifier,
     highlighted: Boolean = false,
     accentBorder: Color? = null,
     onClick: (() -> Unit)? = null,
+    onLongClick: (() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit
 ) {
     val nexaColors = LocalNexaColors.current
+    val haptic = LocalHapticFeedback.current
     val shape = RoundedCornerShape(NexaRadius.lg)
     val bgBrush = if (nexaColors.isDark) {
         if (highlighted) {
@@ -359,23 +368,35 @@ fun BentoTile(
         )
     }
 
-    val clickMod = if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier
+    val clickMod = when {
+        onLongClick != null -> Modifier.combinedClickable(
+            onClick = { onClick?.invoke() },
+            onLongClick = {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                onLongClick()
+            }
+        )
+        onClick != null -> Modifier.clickable(onClick = onClick)
+        else -> Modifier
+    }
 
-    Column(
-        modifier = modifier
-            .shadow(
-                elevation = if (nexaColors.isDark) 0.dp else if (highlighted) 6.dp else 2.dp,
-                shape = shape,
-                ambientColor = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.14f),
-                spotColor = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.18f)
-            )
-            .clip(shape)
-            .background(bgBrush)
-            .border(width = NexaBorder.standard, brush = borderBrush, shape = shape)
-            .then(clickMod)
-            .padding(NexaSpacing.md),
-        content = content
-    )
+    CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
+        Column(
+            modifier = modifier
+                .shadow(
+                    elevation = if (nexaColors.isDark) 0.dp else if (highlighted) 6.dp else 2.dp,
+                    shape = shape,
+                    ambientColor = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.14f),
+                    spotColor = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.18f)
+                )
+                .clip(shape)
+                .background(bgBrush)
+                .border(width = NexaBorder.standard, brush = borderBrush, shape = shape)
+                .then(clickMod)
+                .padding(NexaSpacing.md),
+            content = content
+        )
+    }
 }
 
 /**

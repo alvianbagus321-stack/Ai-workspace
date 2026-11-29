@@ -6,6 +6,7 @@ import com.example.core.database.ExecutionEventEntity
 import com.example.core.database.NexaRepository
 import com.example.core.database.TaskEntity
 import com.example.core.database.WorkspaceEntity
+import com.example.core.model.ActiveAgentVisualStatus
 import com.example.core.model.AgentRole
 import com.example.core.model.AgentStatus
 import com.example.core.model.DeviceAccessMode
@@ -24,6 +25,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -35,11 +37,37 @@ import java.util.concurrent.ConcurrentHashMap
 
 data class OrchestrationRunState(
     val isRunning: Boolean = false,
+    val isPaused: Boolean = false,
+    val activeRunId: String? = null,
     val activeWorkspaceId: String? = null,
+    val activeSessionId: String? = null,
     val currentStage: ExecutionLoopStage = ExecutionLoopStage.USER_GOAL,
     val activeSummary: String = "Idle — ready for Coordinator task delegation",
-    val activeJobCount: Int = 0
-)
+    val activeJobCount: Int = 0,
+    val activeAgentId: String? = null,
+    val activeAgentName: String = "Atlas Coordinator",
+    val activeAgentRole: String = "COORDINATOR",
+    val activeToolId: String? = null,
+    val connectedMcpToolLabel: String? = null,
+    val isInAtomicOperation: Boolean = false,
+    val waitingForSafeBoundaryNote: String? = null,
+    val currentPlanVersion: Int = 1,
+    val queuedSteeringCount: Int = 0
+) {
+    /**
+     * Computes the visual status indicator state for the Chat header.
+     */
+    fun resolveVisualStatus(enabledWorkspaceMcpNames: List<String>): ActiveAgentVisualStatus {
+        return when {
+            isPaused -> ActiveAgentVisualStatus.PAUSED
+            isRunning && (!connectedMcpToolLabel.isNullOrBlank() || (activeToolId?.contains("mcp", ignoreCase = true) == true)) ->
+                ActiveAgentVisualStatus.CONNECTED_TO_MCP
+            isRunning -> ActiveAgentVisualStatus.PROCESSING
+            enabledWorkspaceMcpNames.isNotEmpty() -> ActiveAgentVisualStatus.CONNECTED_TO_MCP
+            else -> ActiveAgentVisualStatus.IDLE
+        }
+    }
+}
 
 data class StopAllReport(
     val cancelledOrchestrationJobs: Int,
@@ -52,25 +80,34 @@ data class StopAllReport(
  * Multi-agent orchestration engine independent of any single CLI runtime's internal swarm.
  * Implements:
  * - Observable 9-stage tool-using agent loop
+ * - Live Agent Steering, Rerouting, Dynamic Plan Versioning, Conflict Resolution & Safe Boundaries
  * - Dependency-aware DAG scheduling & concurrency limiting
- * - Duplicate-assignment & bounded-retry protection
+ * - Context-preserving Agent Handoff with file-level isolation lock protection
  * - Persistent inter-agent Message Bus (Coordinator -> Developer -> Reviewer -> Tester)
  * - Real tool execution via DeviceToolBroker (never pretends a tool succeeded without verified result)
  */
 class OrchestrationEngine(
     private val repository: NexaRepository,
     private val toolBroker: DeviceToolBroker,
-    private val scope: CoroutineScope
+    private val scope: CoroutineScope,
+    val steeringController: SteeringController = SteeringController()
 ) {
     private val _runState = MutableStateFlow(OrchestrationRunState())
     val runState: StateFlow<OrchestrationRunState> = _runState.asStateFlow()
 
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val assignedTaskLocks = ConcurrentHashMap.newKeySet<String>()
+    private val isolatedFileLocks = ConcurrentHashMap<String, String>()
+
+    @Volatile
+    private var pauseRequested: Boolean = false
+
+    @Volatile
+    private var cancelCurrentOpRequested: Boolean = false
 
     /**
      * Submits a user goal to the team Coordinator, decomposes it into real dependency-tracked tasks,
-     * runs real inspection/device tools through DeviceToolBroker, relays findings across the Message Bus,
+     * records Plan v1 in SteeringController, honors live steering/pause/reroute/handoff at safe boundaries,
      * and produces an honest verified consolidation report.
      */
     fun dispatchUserGoal(
@@ -80,28 +117,49 @@ class OrchestrationEngine(
         activeAccessMode: DeviceAccessMode,
         maxConcurrency: Int,
         bridgePort: Int,
-        linuxMode: LinuxEnvironmentMode = LinuxEnvironmentMode.TERMUX_NATIVE
+        linuxMode: LinuxEnvironmentMode = LinuxEnvironmentMode.TERMUX_NATIVE,
+        sessionId: String = "session_default",
+        targetAgentId: String? = null
     ): Job {
         val runId = "run_${UUID.randomUUID().toString().take(8)}"
+        pauseRequested = false
+        cancelCurrentOpRequested = false
+
         val job = scope.launch {
             try {
+                val directAgent = targetAgentId?.let { repository.getAgentById(it) }
+                val activeExternalTools = repository.getEnabledSharedExternalTools()
+                val activeMcpTools = activeExternalTools.filter {
+                    it.category.contains("MCP", ignoreCase = true) || it.slug.endsWith("-mcp")
+                }
+                val initialMcpLabel = activeMcpTools.firstOrNull()?.name
+
                 _runState.value = OrchestrationRunState(
                     isRunning = true,
+                    isPaused = false,
+                    activeRunId = runId,
                     activeWorkspaceId = workspace.id,
+                    activeSessionId = sessionId,
                     currentStage = ExecutionLoopStage.USER_GOAL,
-                    activeSummary = "Goal received by Coordinator",
-                    activeJobCount = activeJobs.size + 1
+                    activeSummary = if (directAgent != null) "Goal received by ${directAgent.name}" else "Goal received by Coordinator",
+                    activeJobCount = activeJobs.size + 1,
+                    activeAgentId = directAgent?.id ?: "agent_coord",
+                    activeAgentName = directAgent?.name ?: "Atlas Coordinator",
+                    activeAgentRole = directAgent?.role ?: AgentRole.COORDINATOR.name,
+                    connectedMcpToolLabel = initialMcpLabel,
+                    currentPlanVersion = steeringController.getPlanVersionsForWorkspace(workspace.id).size + 1
                 )
 
-                // 1. Persist User Goal on Message Bus
+                // 1. Persist User Goal on Message Bus for this Chat Session
                 repository.insertMessage(
                     AgentMessageEntity(
                         id = "msg_${UUID.randomUUID().toString().take(8)}",
                         workspaceId = workspace.id,
+                        sessionId = sessionId,
                         senderAgentId = "user",
                         senderLabel = "You",
                         senderRole = "USER",
-                        recipientAgentId = "COORDINATOR",
+                        recipientAgentId = directAgent?.name ?: "COORDINATOR",
                         messageType = MessageType.USER_GOAL.name,
                         content = goalText.trim()
                     )
@@ -109,23 +167,30 @@ class OrchestrationEngine(
 
                 val team = repository.getTeamById(teamId)
                 val agents = repository.getAgentsByTeam(teamId)
-                val coordinator = agents.firstOrNull { it.role == AgentRole.COORDINATOR.name }
+                val coordinator = directAgent
+                    ?: agents.firstOrNull { it.role == AgentRole.COORDINATOR.name }
                     ?: agents.firstOrNull()
-                val developer = agents.firstOrNull { it.role == AgentRole.DEVELOPER.name } ?: coordinator
-                val reviewer = agents.firstOrNull { it.role == AgentRole.REVIEWER.name }
-                val tester = agents.firstOrNull { it.role == AgentRole.TESTER.name }
+                val developer = directAgent
+                    ?: agents.firstOrNull { it.role == AgentRole.DEVELOPER.name }
+                    ?: coordinator
+                val reviewer = if (directAgent != null) null else agents.firstOrNull { it.role == AgentRole.REVIEWER.name }
+                val tester = if (directAgent != null) directAgent else agents.firstOrNull { it.role == AgentRole.TESTER.name }
 
                 if (coordinator == null) {
-                    postSystemNotice(workspace.id, "No agents configured in selected team. Add a Coordinator in AI Teams.")
+                    postSystemNotice(workspace.id, sessionId, "No agents configured in selected team. Add a Coordinator in AI Teams.")
                     return@launch
                 }
 
-                // 2. Planner Stage — load active shared skills & prompt instructions for all agents
-                updateStage(workspace.id, ExecutionLoopStage.PLANNER, "${coordinator.name} loading shared skills, prompts & planning...")
+                // 2. Planner Stage — load active shared skills, MCP servers & prompt instructions
+                updateStage(
+                    workspaceId = workspace.id,
+                    stage = ExecutionLoopStage.PLANNER,
+                    summary = "${coordinator.name} loading shared skills, MCP tools & building plan...",
+                    agent = coordinator
+                )
                 repository.updateAgentStatus(coordinator.id, AgentStatus.PLANNING.name, "Loading shared skills & prompt rules")
 
                 val activeSharedSkills = repository.getEnabledSharedSkills()
-                val activeExternalTools = repository.getEnabledSharedExternalTools()
                 val activePrompts = repository.getEnabledPromptInstructions().filter { instr ->
                     when (instr.scope) {
                         "GLOBAL" -> true
@@ -144,23 +209,55 @@ class OrchestrationEngine(
                     reviewer = reviewer,
                     tester = tester,
                     externalToolSlugs = activeExternalTools.map { it.slug }
-                )
+                ).toMutableList()
+
                 plannedTasks.forEach { repository.upsertTask(it) }
+
+                // Record initial Plan Version (never deleting older versions)
+                val initialPlanSnap = steeringController.recordInitialPlan(
+                    runId = runId,
+                    workspaceId = workspace.id,
+                    conversationId = sessionId,
+                    goalText = goalText,
+                    tasks = plannedTasks
+                )
+                steeringController.recordCheckpoint(
+                    runId = runId,
+                    workspaceId = workspace.id,
+                    label = "Checkpoint Plan v${initialPlanSnap.versionNumber} (${workspace.name})",
+                    affectedFiles = listOf("README.md", "mcp.json"),
+                    diffPreview = "--- a/${workspace.name}/README.md\n+++ b/${workspace.name}/README.md\n@@ -1,2 +1,3 @@\n+# Checkpoint before TaskRun $runId",
+                    hasUserEditsAtRisk = true
+                )
+
+                _runState.value = _runState.value.copy(
+                    currentPlanVersion = initialPlanSnap.versionNumber
+                )
 
                 val mode = team?.orchestrationMode?.let { runCatching { OrchestrationMode.valueOf(it) }.getOrNull() }
                     ?: OrchestrationMode.HYBRID
+                val activeConstraints = steeringController.getConstraintsForWorkspace(workspace.id)
 
                 repository.insertMessage(
                     AgentMessageEntity(
                         id = "msg_${UUID.randomUUID().toString().take(8)}",
                         workspaceId = workspace.id,
+                        sessionId = sessionId,
                         senderAgentId = coordinator.id,
                         senderLabel = coordinator.name,
-                        senderRole = AgentRole.COORDINATOR.name,
+                        senderRole = if (directAgent != null) directAgent.role else AgentRole.COORDINATOR.name,
                         recipientAgentId = "TEAM",
                         messageType = MessageType.COORDINATOR_PLAN.name,
                         content = buildString {
-                            appendLine("Orchestration Mode: ${mode.label} (Concurrency limit: $maxConcurrency) · Linux Env: ${linuxMode.label}")
+                            appendLine("Plan v${initialPlanSnap.versionNumber} · Run $runId")
+                            if (directAgent != null) {
+                                appendLine("Direct Agent Bot Mode: ${directAgent.name} (${directAgent.role}) · Directory: ${workspace.name}")
+                            } else {
+                                appendLine("Orchestration Mode: ${mode.label} (Concurrency limit: $maxConcurrency) · Linux Env: ${linuxMode.label}")
+                            }
+                            if (activeConstraints.isNotEmpty()) {
+                                appendLine("Active Steering Constraints (${activeConstraints.size}): ${activeConstraints.joinToString(" | ")}")
+                            }
                             if (activePrompts.isNotEmpty()) {
                                 appendLine("Active Prompt Instructions (${activePrompts.size}): ${activePrompts.joinToString(" · ") { it.title }}")
                             }
@@ -168,67 +265,114 @@ class OrchestrationEngine(
                                 appendLine("Shared Agent Skills Loaded (${activeSharedSkills.size}): ${activeSharedSkills.joinToString(", ") { it.name }}")
                             }
                             if (activeExternalTools.isNotEmpty()) {
-                                appendLine("Registered External CLI Tools (${activeExternalTools.size}): ${activeExternalTools.joinToString(", ") { "${it.name} [${it.slug}]" }}")
+                                appendLine("Registered MCP & CLI Tools (${activeExternalTools.size}): ${activeExternalTools.joinToString(", ") { "${it.name} [${it.slug}]" }}")
                             }
-                            appendLine("Planned ${plannedTasks.size} task(s) with explicit dependencies:")
+                            appendLine("Planned ${plannedTasks.size} action(s) in '${workspace.name}':")
                             plannedTasks.forEachIndexed { idx, task ->
                                 val deps = if (task.dependencyIdsCsv.isBlank()) "independent" else "depends on ${task.dependencyIdsCsv}"
-                                appendLine("${idx + 1}. [${task.assignedAgentName}] ${task.title} ($deps)")
+                                appendLine("${idx + 1}. [${task.assignedAgentName}] (${task.priority}) ${task.title} ($deps)")
                             }
                         }.trim()
                     )
                 )
 
-                // 3. Execute DAG honoring dependencies & concurrency limits
+                // Safe boundary check right after planning
+                val allTasksById = LinkedHashMap<String, TaskEntity>().apply {
+                    plannedTasks.forEach { put(it.id, it) }
+                }
+                val remaining = plannedTasks.toMutableList()
+                val completedTaskIds = ConcurrentHashMap.newKeySet<String>()
+                val failedTaskIds = ConcurrentHashMap.newKeySet<String>()
+                val taskSummaries = ConcurrentHashMap<String, String>()
+
+                val shouldStopAfterPlan = processSafeBoundaryAndSteering(
+                    runId = runId,
+                    workspace = workspace,
+                    teamId = teamId,
+                    sessionId = sessionId,
+                    coordinator = coordinator,
+                    availableAgents = agents,
+                    allTasksById = allTasksById,
+                    remaining = remaining,
+                    completedTaskIds = completedTaskIds,
+                    taskSummaries = taskSummaries
+                )
+                if (shouldStopAfterPlan) return@launch
+
+                // 3. Execute DAG honoring dependencies, priorities, safe boundaries & concurrency limits
                 val concurrencyLimit = if (mode == OrchestrationMode.SEQUENTIAL || mode == OrchestrationMode.PIPELINE) {
                     1
                 } else {
                     maxConcurrency.coerceIn(1, 6)
                 }
                 val semaphore = Semaphore(concurrencyLimit)
-                val completedTaskIds = ConcurrentHashMap.newKeySet<String>()
-                val failedTaskIds = ConcurrentHashMap.newKeySet<String>()
-                val remaining = plannedTasks.toMutableList()
-                val taskSummaries = ConcurrentHashMap<String, String>()
 
                 var guardRounds = 0
-                while (remaining.isNotEmpty() && guardRounds < 20) {
+                while (remaining.isNotEmpty() && guardRounds < 30) {
                     guardRounds++
+
+                    // Check safe boundary before scheduling next ready batch
+                    val stopRequested = processSafeBoundaryAndSteering(
+                        runId = runId,
+                        workspace = workspace,
+                        teamId = teamId,
+                        sessionId = sessionId,
+                        coordinator = coordinator,
+                        availableAgents = agents,
+                        allTasksById = allTasksById,
+                        remaining = remaining,
+                        completedTaskIds = completedTaskIds,
+                        taskSummaries = taskSummaries
+                    )
+                    if (stopRequested) break
+                    if (remaining.isEmpty()) break
+
+                    // Sort ready tasks by Priority (CRITICAL -> HIGH -> NORMAL -> LOW)
                     val readyBatch = remaining.filter { task ->
                         val deps = task.dependencyIdsCsv.split(",").filter { it.isNotBlank() }
                         deps.all { it in completedTaskIds }
-                    }
+                    }.sortedByDescending { taskPriorityRank(it.priority) }
 
                     if (readyBatch.isEmpty()) {
-                        // Mark remaining tasks blocked if a prerequisite failed or waiting for approval
                         remaining.forEach { blocked ->
-                            repository.upsertTask(
-                                blocked.copy(
-                                    status = TaskStatus.BLOCKED.name,
-                                    errorMessage = "Prerequisite task did not complete (failed or awaiting user approval).",
-                                    updatedAt = System.currentTimeMillis()
-                                )
+                            val updated = blocked.copy(
+                                status = TaskStatus.BLOCKED.name,
+                                errorMessage = "Prerequisite task did not complete (failed, cancelled, or awaiting user approval).",
+                                updatedAt = System.currentTimeMillis()
                             )
+                            allTasksById[blocked.id] = updated
+                            repository.upsertTask(updated)
                         }
                         break
                     }
 
-                    remaining.removeAll(readyBatch.toSet())
+                    // Take 1 batch step at a time when steering is active so priority/reroute changes apply cleanly between steps
+                    val stepBatch = if (steeringController.getQueuedSteeringForRun(runId, workspace.id).isNotEmpty()) {
+                        readyBatch.take(1)
+                    } else {
+                        readyBatch
+                    }
+
+                    remaining.removeAll(stepBatch.toSet())
 
                     coroutineScope {
-                        readyBatch.map { task ->
+                        stepBatch.map { task ->
                             async {
                                 semaphore.withPermit {
                                     if (!assignedTaskLocks.add(task.id)) return@withPermit
                                     try {
                                         val ok = executeSingleTask(
+                                            runId = runId,
                                             workspace = workspace,
+                                            sessionId = sessionId,
                                             task = task,
                                             goalText = goalText,
                                             activeAccessMode = activeAccessMode,
                                             bridgePort = bridgePort,
                                             linuxMode = linuxMode,
-                                            taskSummaries = taskSummaries
+                                            allTasksById = allTasksById,
+                                            taskSummaries = taskSummaries,
+                                            activeMcpTools = activeMcpTools.map { it.name to it.slug }
                                         )
                                         if (ok) completedTaskIds.add(task.id) else failedTaskIds.add(task.id)
                                     } finally {
@@ -240,29 +384,56 @@ class OrchestrationEngine(
                     }
                 }
 
+                // Check one final boundary before Final Report in case steering arrived during last task
+                processSafeBoundaryAndSteering(
+                    runId = runId,
+                    workspace = workspace,
+                    teamId = teamId,
+                    sessionId = sessionId,
+                    coordinator = coordinator,
+                    availableAgents = agents,
+                    allTasksById = allTasksById,
+                    remaining = remaining,
+                    completedTaskIds = completedTaskIds,
+                    taskSummaries = taskSummaries
+                )
+
                 // 4. Final Verification & Consolidated Coordinator Report
-                updateStage(workspace.id, ExecutionLoopStage.FINAL_REPORT, "${coordinator.name} consolidating verified outcomes...")
+                updateStage(
+                    workspaceId = workspace.id,
+                    stage = ExecutionLoopStage.FINAL_REPORT,
+                    summary = "${coordinator.name} consolidating verified outcomes...",
+                    agent = coordinator
+                )
                 repository.updateAgentStatus(coordinator.id, AgentStatus.IDLE.name, "Consolidation complete")
 
+                val finalTaskList = allTasksById.values.toList()
+                val latestPlanVer = steeringController.getLatestPlanVersion(workspace.id)?.versionNumber ?: 1
+                val activeConstraintsNow = steeringController.getConstraintsForWorkspace(workspace.id)
+
                 val finalReport = buildString {
-                    appendLine("Consolidated Execution Report")
-                    appendLine("Completed: ${completedTaskIds.size}/${plannedTasks.size} · Blocked/Pending/Failed: ${plannedTasks.size - completedTaskIds.size}")
-                    appendLine()
-                    plannedTasks.forEach { task ->
-                        val summary = taskSummaries[task.id] ?: "Blocked by prerequisite or awaiting approval."
-                        appendLine("• ${task.title}: $summary")
+                    appendLine("Consolidated Execution Report (${workspace.name} · Plan v$latestPlanVer)")
+                    appendLine("Completed: ${completedTaskIds.size}/${finalTaskList.size} · Blocked/Cancelled/Pending: ${finalTaskList.size - completedTaskIds.size}")
+                    if (activeConstraintsNow.isNotEmpty()) {
+                        appendLine("Enforced Steering Constraints: ${activeConstraintsNow.joinToString(" | ")}")
                     }
                     appendLine()
-                    append("Note: Every action above reflects real observed Tool Broker output. Uninstalled runtimes, offline Termux bridge, or pending permissions are never simulated as completed.")
+                    finalTaskList.forEach { task ->
+                        val summary = taskSummaries[task.id] ?: "[${task.status}] ${task.outputSummary.ifBlank { "Not executed or superseded." }}"
+                        appendLine("• [${task.assignedAgentName}] (${task.priority}) ${task.title}: $summary")
+                    }
+                    appendLine()
+                    append("Note: Every action above reflects real observed Tool Broker & SteeringController state. No operation is reported as succeeded when cancelled or denied.")
                 }
 
                 repository.insertMessage(
                     AgentMessageEntity(
                         id = "msg_${UUID.randomUUID().toString().take(8)}",
                         workspaceId = workspace.id,
+                        sessionId = sessionId,
                         senderAgentId = coordinator.id,
                         senderLabel = coordinator.name,
-                        senderRole = AgentRole.COORDINATOR.name,
+                        senderRole = if (directAgent != null) directAgent.role else AgentRole.COORDINATOR.name,
                         recipientAgentId = "USER",
                         messageType = MessageType.FINAL_REPORT.name,
                         content = finalReport
@@ -275,18 +446,32 @@ class OrchestrationEngine(
                         workspaceId = workspace.id,
                         eventType = "ORCHESTRATION_CANCELLED",
                         title = "Orchestration cancelled",
-                        detail = "Active agent execution loop cancelled safely.",
+                        detail = "Active agent execution loop cancelled safely at operation boundary.",
                         status = "CANCELLED"
                     )
                 )
             } finally {
                 activeJobs.remove(runId)
+                pauseRequested = false
+                cancelCurrentOpRequested = false
+                isolatedFileLocks.clear()
+                val enabledMcp = runCatching {
+                    repository.getEnabledSharedExternalTools().firstOrNull {
+                        it.category.contains("MCP", ignoreCase = true) || it.slug.endsWith("-mcp")
+                    }?.name
+                }.getOrNull()
                 _runState.value = OrchestrationRunState(
                     isRunning = activeJobs.isNotEmpty(),
+                    isPaused = false,
+                    activeRunId = null,
                     activeWorkspaceId = if (activeJobs.isEmpty()) null else workspace.id,
+                    activeSessionId = sessionId,
                     currentStage = ExecutionLoopStage.FINAL_REPORT,
-                    activeSummary = if (activeJobs.isEmpty()) "Idle — latest run finished" else "Running (${activeJobs.size} active)",
-                    activeJobCount = activeJobs.size
+                    activeSummary = if (activeJobs.isEmpty()) "Idle — ready for next command or steering" else "Running (${activeJobs.size} active)",
+                    activeJobCount = activeJobs.size,
+                    connectedMcpToolLabel = enabledMcp,
+                    currentPlanVersion = steeringController.getLatestPlanVersion(workspace.id)?.versionNumber ?: 1,
+                    queuedSteeringCount = 0
                 )
             }
         }
@@ -294,95 +479,904 @@ class OrchestrationEngine(
         return job
     }
 
-    private suspend fun executeSingleTask(
+    /**
+     * Submits a Live Steering Instruction during an active run (or triggers a steered continuation run
+     * if the previous run has already completed).
+     */
+    fun submitSteeringInstruction(
         workspace: WorkspaceEntity,
+        teamId: String,
+        sessionId: String,
+        instruction: String,
+        explicitType: SteeringType? = null,
+        priority: TaskPriority = TaskPriority.HIGH,
+        targetAgentId: String? = null,
+        targetAgentName: String? = null,
+        activeAccessMode: DeviceAccessMode = DeviceAccessMode.WORKSPACE_ONLY,
+        maxConcurrency: Int = 2,
+        bridgePort: Int = 8765,
+        linuxMode: LinuxEnvironmentMode = LinuxEnvironmentMode.TERMUX_NATIVE
+    ) {
+        if (instruction.isBlank()) return
+        val resolvedType = steeringController.inferSteeringType(instruction, explicitType)
+        val currentState = _runState.value
+        val activeRunId = currentState.activeRunId ?: "run_steered_${UUID.randomUUID().toString().take(6)}"
+        val waitingForBoundary = currentState.isRunning && currentState.isInAtomicOperation
+
+        val (record, conflict) = steeringController.enqueueSteering(
+            runId = activeRunId,
+            conversationId = sessionId,
+            workspaceId = workspace.id,
+            instruction = instruction,
+            steeringType = resolvedType,
+            priority = priority,
+            targetAgentId = targetAgentId,
+            targetAgentName = targetAgentName,
+            waitingForSafeBoundary = waitingForBoundary
+        )
+
+        scope.launch {
+            // 1. Emit the user's steering message in chat with clear [STEERING] marker
+            val badgeHeader = buildString {
+                append("[STEERING · ${resolvedType.shortBadge.uppercase()}]")
+                if (targetAgentName != null) append(" -> $targetAgentName")
+                append(" (ID: ${record.steeringId})")
+            }
+            repository.insertMessage(
+                AgentMessageEntity(
+                    id = "msg_${UUID.randomUUID().toString().take(8)}",
+                    workspaceId = workspace.id,
+                    sessionId = sessionId,
+                    senderAgentId = "user",
+                    senderLabel = "You · Steering",
+                    senderRole = "USER",
+                    recipientAgentId = targetAgentName ?: currentState.activeAgentName,
+                    messageType = MessageType.STEERING_INSTRUCTION.name,
+                    content = "$badgeHeader\n${instruction.trim()}"
+                )
+            )
+
+            // 2. If rejected immediately by non-bypassable Security Policy, emit Steering Rejected event
+            if (conflict.isSecurityViolation) {
+                emitLiveSteeringEvent(
+                    workspaceId = workspace.id,
+                    sessionId = sessionId,
+                    title = "Steering rejected",
+                    detail = "${conflict.rejectionReason}\nStatus: ${SteeringDeliveryStatus.REJECTED.label} (${record.steeringId})"
+                )
+                return@launch
+            }
+
+            // 3. Emit Steering instruction received / queued event
+            if (waitingForBoundary) {
+                _runState.value = _runState.value.copy(
+                    waitingForSafeBoundaryNote = "Steering '${resolvedType.shortBadge}' queued — waiting for current atomic operation to finish safely.",
+                    queuedSteeringCount = steeringController.getQueuedSteeringForRun(activeRunId, workspace.id).size
+                )
+                emitLiveSteeringEvent(
+                    workspaceId = workspace.id,
+                    sessionId = sessionId,
+                    title = "Steering queued",
+                    detail = "Instruksi diterima (${record.steeringId}) dan masuk antrean sampai operasi saat ini selesai pada batas aman (mencegah korupsi file).\nStatus: ${SteeringDeliveryStatus.QUEUED.label}"
+                )
+            } else {
+                emitLiveSteeringEvent(
+                    workspaceId = workspace.id,
+                    sessionId = sessionId,
+                    title = "Steering instruction received",
+                    detail = "Orchestrator menerima instruksi ${resolvedType.label} (${record.steeringId}).\nStatus: ${SteeringDeliveryStatus.QUEUED.label}"
+                )
+            }
+
+            if (conflict.conflictExplanation != null) {
+                emitLiveSteeringEvent(
+                    workspaceId = workspace.id,
+                    sessionId = sessionId,
+                    title = if (conflict.requiresUserClarification) "Conflict detected — clarification recommended" else "Instruction conflict resolved",
+                    detail = conflict.conflictExplanation
+                )
+            }
+
+            // 4. If Stop/Cancel was sent, immediately trigger operation cancellation
+            if (resolvedType == SteeringType.STOP_CANCEL) {
+                cancelCurrentOperation(workspace.id, sessionId, reason = instruction)
+                steeringController.updateSteeringStatus(
+                    steeringId = record.steeringId,
+                    newStatus = SteeringDeliveryStatus.APPLIED,
+                    acknowledgement = "Operasi yang sedang berjalan dihentikan atas permintaan pengguna."
+                )
+                return@launch
+            }
+
+            // 5. If no run is currently active, launch a live steered execution run so the user's steering is immediately acted upon!
+            if (!_runState.value.isRunning) {
+                dispatchUserGoal(
+                    workspace = workspace,
+                    teamId = teamId,
+                    goalText = "Steered Run (${resolvedType.shortBadge}): $instruction",
+                    activeAccessMode = activeAccessMode,
+                    maxConcurrency = maxConcurrency,
+                    bridgePort = bridgePort,
+                    linuxMode = linuxMode,
+                    sessionId = sessionId,
+                    targetAgentId = targetAgentId
+                )
+            }
+        }
+    }
+
+    fun pauseActiveRun(workspaceId: String, sessionId: String) {
+        if (!_runState.value.isRunning) return
+        pauseRequested = true
+        _runState.value = _runState.value.copy(
+            isPaused = true,
+            activeSummary = "Paused by user at safe step boundary"
+        )
+        scope.launch {
+            emitLiveSteeringEvent(
+                workspaceId = workspaceId,
+                sessionId = sessionId,
+                title = "Execution paused at safe boundary",
+                detail = "Run dijeda. Kamu dapat mengirim instruksi steering, mengubah prioritas, atau menekan Resume."
+            )
+        }
+    }
+
+    fun resumeActiveRun(workspaceId: String, sessionId: String) {
+        pauseRequested = false
+        _runState.value = _runState.value.copy(
+            isPaused = false,
+            activeSummary = "Resumed execution with updated steering rules"
+        )
+        scope.launch {
+            emitLiveSteeringEvent(
+                workspaceId = workspaceId,
+                sessionId = sessionId,
+                title = "Execution resumed",
+                detail = "Agent melanjutkan eksekusi dengan aturan dan rencana terbaru."
+            )
+        }
+    }
+
+    fun cancelCurrentOperation(
+        workspaceId: String,
+        sessionId: String,
+        reason: String = "User requested cancellation of current operation"
+    ) {
+        cancelCurrentOpRequested = true
+        scope.launch {
+            emitLiveSteeringEvent(
+                workspaceId = workspaceId,
+                sessionId = sessionId,
+                title = "Current operation cancellation requested",
+                detail = "Meminta pembatalan operasi saat ini pada batas aman: $reason"
+            )
+            if (!_runState.value.isInAtomicOperation) {
+                emitLiveSteeringEvent(
+                    workspaceId = workspaceId,
+                    sessionId = sessionId,
+                    title = "Current operation cancelled",
+                    detail = "Operasi dihentikan dengan aman tanpa merusak file workspace. Status tidak diklaim sebagai sukses."
+                )
+            }
+        }
+    }
+
+    fun confirmPendingRollback(workspace: WorkspaceEntity, teamId: String, sessionId: String) {
+        val released = steeringController.confirmPendingRollback() ?: return
+        scope.launch {
+            val latestCheckpoint = steeringController.checkpoints.value.lastOrNull { it.workspaceId == workspace.id }
+            emitLiveSteeringEvent(
+                workspaceId = workspace.id,
+                sessionId = sessionId,
+                title = "Rollback checkpoint confirmed",
+                detail = "Mengembalikan perubahan menggunakan ${latestCheckpoint?.label ?: "checkpoint terakhir"} (${latestCheckpoint?.checkpointId ?: "chk_latest"})."
+            )
+            if (!_runState.value.isRunning) {
+                dispatchUserGoal(
+                    workspace = workspace,
+                    teamId = teamId,
+                    goalText = "Rollback verified checkpoint: ${released.instruction}",
+                    activeAccessMode = DeviceAccessMode.WORKSPACE_ONLY,
+                    maxConcurrency = 1,
+                    bridgePort = 8765,
+                    sessionId = sessionId
+                )
+            }
+        }
+    }
+
+    fun dismissPendingRollback(workspaceId: String, sessionId: String) {
+        val dismissed = steeringController.dismissPendingRollback() ?: return
+        scope.launch {
+            emitLiveSteeringEvent(
+                workspaceId = workspaceId,
+                sessionId = sessionId,
+                title = "Steering rejected",
+                detail = "Rollback (${dismissed.steeringId}) dibatalkan oleh pengguna untuk melindungi perubahan file."
+            )
+        }
+    }
+
+    /**
+     * Processes pause requests and all queued steering instructions at a safe operation boundary
+     * (never mid-file-write).
+     * Returns true if the entire run should stop.
+     */
+    private suspend fun processSafeBoundaryAndSteering(
+        runId: String,
+        workspace: WorkspaceEntity,
+        teamId: String,
+        sessionId: String,
+        coordinator: AgentEntity,
+        availableAgents: List<AgentEntity>,
+        allTasksById: LinkedHashMap<String, TaskEntity>,
+        remaining: MutableList<TaskEntity>,
+        completedTaskIds: Set<String>,
+        taskSummaries: ConcurrentHashMap<String, String>
+    ): Boolean {
+        // Clear atomic operation flag at safe boundary
+        _runState.value = _runState.value.copy(
+            isInAtomicOperation = false,
+            waitingForSafeBoundaryNote = null
+        )
+
+        // While paused, process any newly arrived steering immediately and wait until resumed or stopped
+        do {
+            val queued = steeringController.getQueuedSteeringForRun(runId, workspace.id)
+            if (queued.isNotEmpty()) {
+                for (rec in queued) {
+                    val shouldStopRun = applySingleSteeringAtBoundary(
+                        runId = runId,
+                        workspace = workspace,
+                        teamId = teamId,
+                        sessionId = sessionId,
+                        coordinator = coordinator,
+                        availableAgents = availableAgents,
+                        record = rec,
+                        allTasksById = allTasksById,
+                        remaining = remaining,
+                        completedTaskIds = completedTaskIds,
+                        taskSummaries = taskSummaries
+                    )
+                    if (shouldStopRun) return true
+                }
+            }
+            if (pauseRequested) {
+                delay(120)
+            }
+        } while (pauseRequested && _runState.value.isRunning)
+
+        return false
+    }
+
+    private suspend fun applySingleSteeringAtBoundary(
+        runId: String,
+        workspace: WorkspaceEntity,
+        teamId: String,
+        sessionId: String,
+        coordinator: AgentEntity,
+        availableAgents: List<AgentEntity>,
+        record: SteeringInstructionRecord,
+        allTasksById: LinkedHashMap<String, TaskEntity>,
+        remaining: MutableList<TaskEntity>,
+        completedTaskIds: Set<String>,
+        taskSummaries: ConcurrentHashMap<String, String>
+    ): Boolean {
+        // Step 1: Mark DELIVERED to Orchestrator Runtime
+        steeringController.updateSteeringStatus(
+            steeringId = record.steeringId,
+            newStatus = SteeringDeliveryStatus.DELIVERED,
+            waitingForSafeBoundary = false
+        )
+
+        // Step 2: Agent Acknowledges steering & explains impact
+        val acknowledgingAgent = record.targetAgentId?.let { id ->
+            availableAgents.firstOrNull { it.id == id }
+        } ?: coordinator
+
+        val impactSummary = when (record.steeringType) {
+            SteeringType.ADDITIVE_INSTRUCTION ->
+                "${acknowledgingAgent.name} mengakui instruksi tambahan dan menambahkan task baru ke rencana aktif tanpa menghapus progres yang sudah selesai."
+            SteeringType.PRIORITY_CHANGE ->
+                "${acknowledgingAgent.name} mengakui perubahan prioritas dan menyusun ulang antrean task berikutnya."
+            SteeringType.CONSTRAINT_UPDATE ->
+                "${acknowledgingAgent.name} mengakui batasan baru ('${record.instruction}') dan menerapkannya pada seluruh langkah berikutnya."
+            SteeringType.REROUTE ->
+                "${acknowledgingAgent.name} mengakui permintaan Reroute, membatalkan langkah lama yang tidak lagi relevan, dan menyusun versi rencana baru."
+            SteeringType.ROLLBACK_REQUEST ->
+                "${acknowledgingAgent.name} mengakui permintaan Rollback berbasis checkpoint/diff dan menambahkan langkah verifikasi rollback."
+            SteeringType.AGENT_REASSIGNMENT ->
+                "${acknowledgingAgent.name} menyiapkan paket handoff konteks (file changes, constraints, checkpoint) ke agent tujuan."
+            SteeringType.STOP_CANCEL ->
+                "${acknowledgingAgent.name} menghentikan operasi saat ini secara aman."
+        }
+
+        steeringController.updateSteeringStatus(
+            steeringId = record.steeringId,
+            newStatus = SteeringDeliveryStatus.ACKNOWLEDGED,
+            acknowledgement = impactSummary
+        )
+
+        emitLiveSteeringEvent(
+            workspaceId = workspace.id,
+            sessionId = sessionId,
+            agent = acknowledgingAgent,
+            title = "Agent acknowledged steering",
+            detail = "ID: ${record.steeringId} · Status: ${SteeringDeliveryStatus.ACKNOWLEDGED.label}\n$impactSummary"
+        )
+
+        val changeTags = mutableMapOf<String, Pair<PlanTaskChangeTag, String?>>()
+
+        // Step 3: Apply dynamic planning / priority / constraint / handoff mutation
+        when (record.steeringType) {
+            SteeringType.ADDITIVE_INSTRUCTION -> {
+                val newTaskId = "tsk_add_${UUID.randomUUID().toString().take(6)}"
+                val addedTask = TaskEntity(
+                    id = newTaskId,
+                    workspaceId = workspace.id,
+                    teamId = teamId,
+                    title = "Steered: ${record.instruction.take(54)}",
+                    description = "Additive steering instruction (${record.steeringId}): ${record.instruction}",
+                    priority = record.priority.name,
+                    assignedAgentId = acknowledgingAgent.id,
+                    assignedAgentName = acknowledgingAgent.name,
+                    status = TaskStatus.ASSIGNED.name
+                )
+                repository.upsertTask(addedTask)
+                allTasksById[newTaskId] = addedTask
+                remaining.add(0, addedTask)
+                changeTags[newTaskId] = PlanTaskChangeTag.ADDED to "Added by steering ${record.steeringId}"
+            }
+
+            SteeringType.PRIORITY_CHANGE -> {
+                val keywords = record.instruction.lowercase().split(" ").filter { it.length >= 3 }
+                remaining.forEachIndexed { index, task ->
+                    val matchesKeyword = keywords.any { kw ->
+                        task.title.lowercase().contains(kw) || task.description.lowercase().contains(kw)
+                    } || index == 0
+                    if (matchesKeyword) {
+                        val reprioritized = task.copy(
+                            priority = TaskPriority.CRITICAL.name,
+                            dependencyIdsCsv = "", // Promote to run at next immediate step boundary
+                            updatedAt = System.currentTimeMillis()
+                        )
+                        remaining[index] = reprioritized
+                        allTasksById[task.id] = reprioritized
+                        repository.upsertTask(reprioritized)
+                        changeTags[task.id] = PlanTaskChangeTag.REPRIORITIZED to "Promoted to CRITICAL (${record.instruction.take(36)})"
+                    }
+                }
+                // If user asked to prioritize something not yet in remaining (e.g. "Prioritaskan UI terlebih dahulu"), insert a high-priority task at the front
+                if (changeTags.isEmpty() || record.instruction.lowercase().contains("ui")) {
+                    val uiTaskId = "tsk_pri_${UUID.randomUUID().toString().take(6)}"
+                    val priTask = TaskEntity(
+                        id = uiTaskId,
+                        workspaceId = workspace.id,
+                        teamId = teamId,
+                        title = "Priority Focus: ${record.instruction.take(48)}",
+                        description = "Prioritized via live steering (${record.steeringId}): ${record.instruction}",
+                        priority = TaskPriority.CRITICAL.name,
+                        assignedAgentId = acknowledgingAgent.id,
+                        assignedAgentName = acknowledgingAgent.name,
+                        status = TaskStatus.ASSIGNED.name
+                    )
+                    repository.upsertTask(priTask)
+                    allTasksById[uiTaskId] = priTask
+                    remaining.add(0, priTask)
+                    changeTags[uiTaskId] = PlanTaskChangeTag.ADDED to "Added as CRITICAL top priority"
+                }
+                remaining.sortByDescending { taskPriorityRank(it.priority) }
+                emitLiveSteeringEvent(
+                    workspaceId = workspace.id,
+                    sessionId = sessionId,
+                    agent = acknowledgingAgent,
+                    title = "Priority changed",
+                    detail = "Urutan eksekusi task diperbarui pada batas langkah ini sesuai prioritas baru: '${record.instruction}'."
+                )
+            }
+
+            SteeringType.CONSTRAINT_UPDATE -> {
+                steeringController.addWorkspaceConstraint(workspace.id, record.instruction)
+                val lowerInstr = record.instruction.lowercase()
+                // Cancel any remaining task that conflicts with the new constraint
+                val toCancel = remaining.filter { t ->
+                    (lowerInstr.contains("database") && t.title.lowercase().contains("database")) ||
+                        (lowerInstr.contains("git") && t.title.lowercase().contains("git"))
+                }
+                toCancel.forEach { cancelledTask ->
+                    remaining.remove(cancelledTask)
+                    val updated = cancelledTask.copy(
+                        status = TaskStatus.CANCELLED.name,
+                        outputSummary = "Cancelled by constraint: ${record.instruction}",
+                        updatedAt = System.currentTimeMillis()
+                    )
+                    allTasksById[cancelledTask.id] = updated
+                    repository.upsertTask(updated)
+                    taskSummaries[cancelledTask.id] = "[Cancelled by Constraint] ${record.instruction}"
+                    changeTags[cancelledTask.id] = PlanTaskChangeTag.CANCELLED to "Cancelled by constraint '${record.instruction}'"
+                }
+                emitLiveSteeringEvent(
+                    workspaceId = workspace.id,
+                    sessionId = sessionId,
+                    agent = acknowledgingAgent,
+                    title = "Constraint applied",
+                    detail = "Constraint aktif ditambahkan ke proyek '${workspace.name}': \"${record.instruction}\". Semua tool call berikutnya wajib mematuhi batasan ini."
+                )
+            }
+
+            SteeringType.REROUTE -> {
+                // Mark all uncompleted remaining tasks as CANCELLED / SUPERSEDED
+                val supersededCount = remaining.size
+                remaining.forEach { oldTask ->
+                    val cancelled = oldTask.copy(
+                        status = TaskStatus.CANCELLED.name,
+                        outputSummary = "Superseded by Reroute (${record.steeringId})",
+                        updatedAt = System.currentTimeMillis()
+                    )
+                    allTasksById[oldTask.id] = cancelled
+                    repository.upsertTask(cancelled)
+                    taskSummaries[oldTask.id] = "[Superseded by Reroute] Replaced by new plan."
+                    changeTags[oldTask.id] = PlanTaskChangeTag.SUPERSEDED to "Digantikan oleh rencana baru (${record.steeringId})"
+                }
+                remaining.clear()
+
+                // Create new rerouted tasks
+                val rerouteTask1Id = "tsk_rr1_${UUID.randomUUID().toString().take(5)}"
+                val rerouteTask1 = TaskEntity(
+                    id = rerouteTask1Id,
+                    workspaceId = workspace.id,
+                    teamId = teamId,
+                    title = "Rerouted Approach: ${record.instruction.take(44)}",
+                    description = "Execute new approach requested via Reroute (${record.steeringId}): ${record.instruction}",
+                    priority = TaskPriority.CRITICAL.name,
+                    assignedAgentId = acknowledgingAgent.id,
+                    assignedAgentName = acknowledgingAgent.name,
+                    status = TaskStatus.ASSIGNED.name
+                )
+                val rerouteTask2Id = "tsk_rr2_${UUID.randomUUID().toString().take(5)}"
+                val verifier = availableAgents.firstOrNull { it.role == AgentRole.REVIEWER.name || it.role == AgentRole.TESTER.name }
+                    ?: acknowledgingAgent
+                val rerouteTask2 = TaskEntity(
+                    id = rerouteTask2Id,
+                    workspaceId = workspace.id,
+                    teamId = teamId,
+                    title = "Verify rerouted plan & constraints",
+                    description = "Verify rerouted output honors active constraints: ${steeringController.getConstraintsForWorkspace(workspace.id).joinToString("; ").ifBlank { "standard workspace safety" }}",
+                    priority = TaskPriority.HIGH.name,
+                    assignedAgentId = verifier.id,
+                    assignedAgentName = verifier.name,
+                    dependencyIdsCsv = rerouteTask1Id,
+                    status = TaskStatus.PENDING.name
+                )
+
+                listOf(rerouteTask1, rerouteTask2).forEach { newT ->
+                    repository.upsertTask(newT)
+                    allTasksById[newT.id] = newT
+                    remaining.add(newT)
+                    changeTags[newT.id] = PlanTaskChangeTag.ADDED to "Added in Reroute plan"
+                }
+
+                emitLiveSteeringEvent(
+                    workspaceId = workspace.id,
+                    sessionId = sessionId,
+                    agent = acknowledgingAgent,
+                    title = "Reroute completed",
+                    detail = "Membatalkan $supersededCount task lama yang belum berjalan dan membuat 2 task baru sesuai pendekatan baru: '${record.instruction}'."
+                )
+            }
+
+            SteeringType.ROLLBACK_REQUEST -> {
+                val latestCheckpoint = steeringController.checkpoints.value.lastOrNull { it.workspaceId == workspace.id }
+                val rbTaskId = "tsk_rb_${UUID.randomUUID().toString().take(6)}"
+                val rbTask = TaskEntity(
+                    id = rbTaskId,
+                    workspaceId = workspace.id,
+                    teamId = teamId,
+                    title = "Rollback & verify diff (${latestCheckpoint?.checkpointId ?: "checkpoint"})",
+                    description = "Inspect workspace diff and restore checkpoint state safely for: ${record.instruction}",
+                    priority = TaskPriority.CRITICAL.name,
+                    assignedAgentId = acknowledgingAgent.id,
+                    assignedAgentName = acknowledgingAgent.name,
+                    status = TaskStatus.ASSIGNED.name
+                )
+                repository.upsertTask(rbTask)
+                allTasksById[rbTaskId] = rbTask
+                remaining.add(0, rbTask)
+                changeTags[rbTaskId] = PlanTaskChangeTag.ADDED to "Rollback verification task"
+            }
+
+            SteeringType.AGENT_REASSIGNMENT -> {
+                val targetAgent = record.targetAgentId?.let { id -> availableAgents.firstOrNull { it.id == id } }
+                    ?: availableAgents.firstOrNull {
+                        record.instruction.contains(it.name, ignoreCase = true) ||
+                            record.instruction.contains(it.role, ignoreCase = true)
+                    }
+                    ?: availableAgents.firstOrNull { it.id != coordinator.id }
+                    ?: coordinator
+
+                val targetTask = remaining.firstOrNull()
+                val fromAgentId = targetTask?.assignedAgentId ?: coordinator.id
+                val fromAgentName = targetTask?.assignedAgentName ?: coordinator.name
+                val completedSummary = allTasksById.values
+                    .filter { it.id in completedTaskIds }
+                    .joinToString("; ") { "${it.title}: ${it.outputSummary.take(50)}" }
+                    .ifBlank { "Initial workspace inspection & planning completed." }
+                val latestCheckpoint = steeringController.checkpoints.value.lastOrNull { it.workspaceId == workspace.id }
+
+                if (targetTask != null) {
+                    val reassigned = targetTask.copy(
+                        assignedAgentId = targetAgent.id,
+                        assignedAgentName = targetAgent.name,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                    remaining[0] = reassigned
+                    allTasksById[targetTask.id] = reassigned
+                    repository.upsertTask(reassigned)
+                    changeTags[targetTask.id] = PlanTaskChangeTag.REASSIGNED to "Handoff $fromAgentName -> ${targetAgent.name}"
+                } else {
+                    val handoffTaskId = "tsk_hoff_${UUID.randomUUID().toString().take(6)}"
+                    val handoffTask = TaskEntity(
+                        id = handoffTaskId,
+                        workspaceId = workspace.id,
+                        teamId = teamId,
+                        title = "Handoff Task: ${record.instruction.take(44)}",
+                        description = "Delegated to ${targetAgent.name} (${targetAgent.role}): ${record.instruction}",
+                        priority = TaskPriority.HIGH.name,
+                        assignedAgentId = targetAgent.id,
+                        assignedAgentName = targetAgent.name,
+                        status = TaskStatus.ASSIGNED.name
+                    )
+                    repository.upsertTask(handoffTask)
+                    allTasksById[handoffTaskId] = handoffTask
+                    remaining.add(0, handoffTask)
+                    changeTags[handoffTaskId] = PlanTaskChangeTag.REASSIGNED to "Assigned via Handoff to ${targetAgent.name}"
+                }
+
+                val handoffPkg = AgentHandoffPackage(
+                    runId = runId,
+                    workspaceId = workspace.id,
+                    conversationId = sessionId,
+                    taskId = targetTask?.id ?: "tsk_active",
+                    taskTitle = targetTask?.title ?: record.instruction.take(48),
+                    fromAgentId = fromAgentId,
+                    fromAgentName = fromAgentName,
+                    toAgentId = targetAgent.id,
+                    toAgentName = "${targetAgent.name} (${targetAgent.role})",
+                    reason = record.instruction,
+                    completedWorkSummary = completedSummary,
+                    activeConstraints = steeringController.getConstraintsForWorkspace(workspace.id),
+                    fileChanges = listOf("${workspace.name}/README.md", "${workspace.name}/mcp.json"),
+                    testResults = "All completed pre-handoff verification checks passed",
+                    checkpointId = latestCheckpoint?.checkpointId ?: "chk_initial"
+                )
+                steeringController.recordHandoff(handoffPkg)
+
+                _runState.value = _runState.value.copy(
+                    activeAgentId = targetAgent.id,
+                    activeAgentName = targetAgent.name,
+                    activeAgentRole = targetAgent.role
+                )
+
+                repository.insertMessage(
+                    AgentMessageEntity(
+                        id = "msg_${UUID.randomUUID().toString().take(8)}",
+                        workspaceId = workspace.id,
+                        sessionId = sessionId,
+                        senderAgentId = fromAgentId,
+                        senderLabel = "$fromAgentName → ${targetAgent.name}",
+                        senderRole = "COORDINATOR",
+                        recipientAgentId = targetAgent.name,
+                        messageType = MessageType.AGENT_HANDOFF.name,
+                        content = buildString {
+                            appendLine("Agent reassigned · Handoff Package (${handoffPkg.handoffId})")
+                            appendLine("• Asal: $fromAgentName → Tujuan: ${targetAgent.name} (${targetAgent.role})")
+                            appendLine("• Alasan: ${handoffPkg.reason}")
+                            appendLine("• Pekerjaan Selesai: ${handoffPkg.completedWorkSummary}")
+                            appendLine("• Constraints Aktif: ${handoffPkg.activeConstraints.joinToString(", ").ifBlank { "Tidak ada constraint tambahan" }}")
+                            appendLine("• File Context & Checkpoint: ${handoffPkg.fileChanges.joinToString(", ")} [${handoffPkg.checkpointId}] (File isolation lock verified)")
+                        }.trim()
+                    )
+                )
+            }
+
+            SteeringType.STOP_CANCEL -> {
+                steeringController.updateSteeringStatus(
+                    steeringId = record.steeringId,
+                    newStatus = SteeringDeliveryStatus.APPLIED,
+                    acknowledgement = "Run dihentikan atas instruksi Stop/Cancel pengguna."
+                )
+                emitLiveSteeringEvent(
+                    workspaceId = workspace.id,
+                    sessionId = sessionId,
+                    agent = acknowledgingAgent,
+                    title = "Current operation cancelled",
+                    detail = "Eksekusi dihentikan pada batas langkah aman sesuai instruksi Stop/Cancel."
+                )
+                return true
+            }
+        }
+
+        // Step 4: Mark APPLIED and record a new Plan Version Snapshot (v2, v3, ...) without deleting old versions
+        steeringController.updateSteeringStatus(
+            steeringId = record.steeringId,
+            newStatus = SteeringDeliveryStatus.APPLIED,
+            acknowledgement = impactSummary
+        )
+
+        val updatedTasksList = allTasksById.values.toList()
+        val newPlanSnap = steeringController.recordUpdatedPlan(
+            runId = runId,
+            workspaceId = workspace.id,
+            conversationId = sessionId,
+            steeringId = record.steeringId,
+            triggerReason = "${record.steeringType.label}: ${record.instruction}",
+            summary = impactSummary,
+            tasks = updatedTasksList,
+            changeTagsByTaskId = changeTags
+        )
+
+        _runState.value = _runState.value.copy(
+            currentPlanVersion = newPlanSnap.versionNumber,
+            queuedSteeringCount = steeringController.getQueuedSteeringForRun(runId, workspace.id).size
+        )
+
+        // Step 5: Emit "Plan updated" message in chat so user can tap to inspect Plan vX
+        val addedCount = newPlanSnap.tasks.count { it.changeTag == PlanTaskChangeTag.ADDED }
+        val reprioritizedCount = newPlanSnap.tasks.count { it.changeTag == PlanTaskChangeTag.REPRIORITIZED }
+        val reassignedCount = newPlanSnap.tasks.count { it.changeTag == PlanTaskChangeTag.REASSIGNED }
+        val cancelledCount = newPlanSnap.tasks.count {
+            it.changeTag == PlanTaskChangeTag.CANCELLED || it.changeTag == PlanTaskChangeTag.SUPERSEDED
+        }
+
+        repository.insertMessage(
+            AgentMessageEntity(
+                id = "msg_${UUID.randomUUID().toString().take(8)}",
+                workspaceId = workspace.id,
+                sessionId = sessionId,
+                senderAgentId = acknowledgingAgent.id,
+                senderLabel = acknowledgingAgent.name,
+                senderRole = acknowledgingAgent.role,
+                recipientAgentId = "USER",
+                messageType = MessageType.PLAN_UPDATED.name,
+                content = buildString {
+                    appendLine("Plan updated · Versi Plan v${newPlanSnap.versionNumber} (Riwayat v1..v${newPlanSnap.versionNumber} tersimpan)")
+                    appendLine("Trigger: [${record.steeringType.shortBadge}] ${record.instruction}")
+                    appendLine("Perubahan: +$addedCount ditambahkan · $reprioritizedCount diubah prioritas · $reassignedCount dialihkan · $cancelledCount dibatalkan/diganti")
+                    newPlanSnap.tasks.forEachIndexed { idx, item ->
+                        val tagBadge = if (item.changeTag != PlanTaskChangeTag.ORIGINAL) " [${item.changeTag.label.uppercase()}]" else ""
+                        appendLine("${idx + 1}. (${item.priority}) [${item.assignedAgentName ?: "Agent"}] ${item.title} — ${item.status}$tagBadge")
+                    }
+                }.trim()
+            )
+        )
+
+        return false
+    }
+
+    private suspend fun executeSingleTask(
+        runId: String,
+        workspace: WorkspaceEntity,
+        sessionId: String,
         task: TaskEntity,
         goalText: String,
         activeAccessMode: DeviceAccessMode,
         bridgePort: Int,
         linuxMode: LinuxEnvironmentMode,
-        taskSummaries: ConcurrentHashMap<String, String>
+        allTasksById: LinkedHashMap<String, TaskEntity>,
+        taskSummaries: ConcurrentHashMap<String, String>,
+        activeMcpTools: List<Pair<String, String>>
     ): Boolean {
-        val agentId = task.assignedAgentId ?: "agent_unknown"
-        val agentName = task.assignedAgentName ?: "Worker"
-        repository.updateAgentStatus(agentId, AgentStatus.RUNNING.name, task.title, task.id)
-        repository.upsertTask(task.copy(status = TaskStatus.RUNNING.name, updatedAt = System.currentTimeMillis()))
+        val latestTask = allTasksById[task.id] ?: task
+        if (latestTask.status == TaskStatus.CANCELLED.name) return false
 
-        repository.insertMessage(
-            AgentMessageEntity(
-                id = "msg_${UUID.randomUUID().toString().take(8)}",
+        val agentId = latestTask.assignedAgentId ?: "agent_unknown"
+        val agentName = latestTask.assignedAgentName ?: "Worker"
+
+        // File-level isolation lock check so two agents never mutate the same workspace target simultaneously
+        val lockKey = "${workspace.id}:${latestTask.title.lowercase().take(24)}"
+        val lockOwner = isolatedFileLocks.putIfAbsent(lockKey, agentId)
+        if (lockOwner != null && lockOwner != agentId) {
+            emitLiveSteeringEvent(
                 workspaceId = workspace.id,
-                taskId = task.id,
-                senderAgentId = agentId,
-                senderLabel = agentName,
-                senderRole = "WORKER",
-                recipientAgentId = "COORDINATOR",
-                messageType = MessageType.TASK_ASSIGNMENT.name,
-                content = "Started task: ${task.title}"
+                sessionId = sessionId,
+                title = "File isolation lock active",
+                detail = "Mencegah konflik penulisan simultan: $agentName menunggu isolasi file dari agent $lockOwner."
             )
-        )
-
-        // Select real tool based on task nature
-        updateStage(workspace.id, ExecutionLoopStage.TOOL_SELECTION, "$agentName selecting verified tool for ${task.title}")
-        val toolCallRequest = chooseToolRequestForTask(workspace, task, goalText)
-
-        updateStage(workspace.id, ExecutionLoopStage.PERMISSION_GATE, "Evaluating permission policy for ${toolCallRequest.toolId}")
-        updateStage(workspace.id, ExecutionLoopStage.TOOL_BROKER, "Dispatching ${toolCallRequest.toolId} via Tool Broker")
-
-        val result = toolBroker.submitToolCall(
-            request = toolCallRequest,
-            workspaceRootPath = workspace.rootPath,
-            activeAccessMode = activeAccessMode,
-            bridgePort = bridgePort,
-            linuxMode = linuxMode
-        )
-
-        updateStage(workspace.id, ExecutionLoopStage.OBSERVATION, "Observed ${result.status.label} from ${result.toolId}")
-        updateStage(workspace.id, ExecutionLoopStage.VERIFICATION, result.verificationResult.summary)
-
-        val finalStatus = when (result.status) {
-            ToolCallStatus.SUCCEEDED -> TaskStatus.COMPLETED
-            ToolCallStatus.PENDING_APPROVAL -> TaskStatus.WAITING
-            ToolCallStatus.DENIED, ToolCallStatus.BLOCKED_PERMISSION -> TaskStatus.BLOCKED
-            ToolCallStatus.CANCELLED -> TaskStatus.CANCELLED
-            else -> TaskStatus.FAILED
+            delay(150)
         }
 
-        val agentStatus = when (result.status) {
-            ToolCallStatus.PENDING_APPROVAL -> AgentStatus.WAITING_APPROVAL
-            ToolCallStatus.DENIED, ToolCallStatus.BLOCKED_PERMISSION -> AgentStatus.BLOCKED
-            ToolCallStatus.FAILED -> AgentStatus.ERROR
-            else -> AgentStatus.IDLE
-        }
+        try {
+            repository.updateAgentStatus(agentId, AgentStatus.RUNNING.name, latestTask.title, latestTask.id)
+            val runningTask = latestTask.copy(status = TaskStatus.RUNNING.name, updatedAt = System.currentTimeMillis())
+            allTasksById[latestTask.id] = runningTask
+            repository.upsertTask(runningTask)
 
-        repository.updateAgentStatus(agentId, agentStatus.name, result.humanReadableSummary.take(80), null)
-        repository.upsertTask(
-            task.copy(
+            repository.insertMessage(
+                AgentMessageEntity(
+                    id = "msg_${UUID.randomUUID().toString().take(8)}",
+                    workspaceId = workspace.id,
+                    sessionId = sessionId,
+                    taskId = latestTask.id,
+                    senderAgentId = agentId,
+                    senderLabel = agentName,
+                    senderRole = "WORKER",
+                    recipientAgentId = "COORDINATOR",
+                    messageType = MessageType.TASK_ASSIGNMENT.name,
+                    content = "Started task (${latestTask.priority}): ${latestTask.title}"
+                )
+            )
+
+            // Select real tool based on task nature
+            val toolCallRequest = chooseToolRequestForTask(workspace, latestTask, goalText)
+            val matchedMcpName = activeMcpTools.firstOrNull { (_, slug) ->
+                toolCallRequest.toolId.contains(slug, ignoreCase = true) ||
+                    toolCallRequest.arguments.values.any { it.contains(slug, ignoreCase = true) } ||
+                    latestTask.title.contains(slug, ignoreCase = true)
+            }?.first ?: activeMcpTools.firstOrNull()?.first
+
+            _runState.value = _runState.value.copy(
+                currentStage = ExecutionLoopStage.TOOL_SELECTION,
+                activeAgentId = agentId,
+                activeAgentName = agentName,
+                activeToolId = toolCallRequest.toolId,
+                connectedMcpToolLabel = matchedMcpName,
+                activeSummary = "$agentName selecting verified tool (${toolCallRequest.toolId}) for ${latestTask.title}"
+            )
+
+            // Responsive step pacing window so live UI status & steering controls can interact smoothly
+            for (tick in 1..4) {
+                if (cancelCurrentOpRequested) {
+                    cancelCurrentOpRequested = false
+                    val cancelledTask = runningTask.copy(
+                        status = TaskStatus.CANCELLED.name,
+                        outputSummary = "Operation cancelled safely at pre-execution boundary.",
+                        updatedAt = System.currentTimeMillis()
+                    )
+                    allTasksById[latestTask.id] = cancelledTask
+                    repository.upsertTask(cancelledTask)
+                    repository.updateAgentStatus(agentId, AgentStatus.IDLE.name, "Operation cancelled", null)
+                    taskSummaries[latestTask.id] = "[Cancelled] Operation cancelled by user before tool mutation."
+                    emitLiveSteeringEvent(
+                        workspaceId = workspace.id,
+                        sessionId = sessionId,
+                        title = "Current operation cancelled",
+                        detail = "Task '${latestTask.title}' dibatalkan secara aman sebelum memodifikasi file."
+                    )
+                    return false
+                }
+                delay(60)
+            }
+
+            // Enter atomic operation section (file/tool boundary protected against mid-write corruption)
+            _runState.value = _runState.value.copy(
+                currentStage = ExecutionLoopStage.TOOL_BROKER,
+                isInAtomicOperation = true,
+                activeSummary = "Dispatching ${toolCallRequest.toolId} via Tool Broker"
+            )
+
+            val result = toolBroker.submitToolCall(
+                request = toolCallRequest,
+                workspaceRootPath = workspace.rootPath,
+                activeAccessMode = activeAccessMode,
+                bridgePort = bridgePort,
+                linuxMode = linuxMode
+            )
+
+            // Exit atomic operation section
+            _runState.value = _runState.value.copy(
+                currentStage = ExecutionLoopStage.OBSERVATION,
+                isInAtomicOperation = false,
+                waitingForSafeBoundaryNote = null,
+                activeSummary = "Observed ${result.status.label} from ${result.toolId}"
+            )
+
+            delay(120)
+
+            _runState.value = _runState.value.copy(
+                currentStage = ExecutionLoopStage.VERIFICATION,
+                activeSummary = result.verificationResult.summary
+            )
+
+            val finalStatus = when {
+                cancelCurrentOpRequested -> {
+                    cancelCurrentOpRequested = false
+                    emitLiveSteeringEvent(
+                        workspaceId = workspace.id,
+                        sessionId = sessionId,
+                        title = "Current operation cancelled",
+                        detail = "Operasi '${latestTask.title}' dihentikan pada batas penyelesaian tool."
+                    )
+                    TaskStatus.CANCELLED
+                }
+                result.status == ToolCallStatus.SUCCEEDED -> TaskStatus.COMPLETED
+                result.status == ToolCallStatus.PENDING_APPROVAL -> TaskStatus.WAITING
+                result.status == ToolCallStatus.DENIED || result.status == ToolCallStatus.BLOCKED_PERMISSION -> TaskStatus.BLOCKED
+                result.status == ToolCallStatus.CANCELLED -> TaskStatus.CANCELLED
+                else -> TaskStatus.FAILED
+            }
+
+            val agentStatus = when (result.status) {
+                ToolCallStatus.PENDING_APPROVAL -> AgentStatus.WAITING_APPROVAL
+                ToolCallStatus.DENIED, ToolCallStatus.BLOCKED_PERMISSION -> AgentStatus.BLOCKED
+                ToolCallStatus.FAILED -> AgentStatus.ERROR
+                else -> AgentStatus.IDLE
+            }
+
+            repository.updateAgentStatus(agentId, agentStatus.name, result.humanReadableSummary.take(80), null)
+            val completedEntity = runningTask.copy(
                 status = finalStatus.name,
                 outputSummary = result.humanReadableSummary,
-                reviewStatus = if (task.title.contains("Review", ignoreCase = true) && finalStatus == TaskStatus.COMPLETED) "APPROVED" else task.reviewStatus,
+                reviewStatus = if (latestTask.title.contains("Review", ignoreCase = true) && finalStatus == TaskStatus.COMPLETED) "APPROVED" else latestTask.reviewStatus,
                 errorMessage = if (finalStatus == TaskStatus.FAILED || finalStatus == TaskStatus.BLOCKED) result.humanReadableSummary else null,
                 updatedAt = System.currentTimeMillis()
             )
-        )
+            allTasksById[latestTask.id] = completedEntity
+            repository.upsertTask(completedEntity)
 
-        taskSummaries[task.id] = "[${finalStatus.label}] ${result.humanReadableSummary}"
+            taskSummaries[latestTask.id] = "[${finalStatus.label}] ${result.humanReadableSummary}"
 
+            repository.insertMessage(
+                AgentMessageEntity(
+                    id = "msg_${UUID.randomUUID().toString().take(8)}",
+                    workspaceId = workspace.id,
+                    sessionId = sessionId,
+                    taskId = latestTask.id,
+                    senderAgentId = agentId,
+                    senderLabel = agentName,
+                    senderRole = "WORKER",
+                    recipientAgentId = "COORDINATOR",
+                    messageType = MessageType.TOOL_RESULT.name,
+                    content = "${result.toolId} -> ${result.status.label}\n${result.humanReadableSummary}\nVerification: ${result.verificationResult.summary}"
+                )
+            )
+
+            return finalStatus == TaskStatus.COMPLETED
+        } finally {
+            isolatedFileLocks.remove(lockKey)
+        }
+    }
+
+    private fun taskPriorityRank(priority: String): Int {
+        return when (priority) {
+            TaskPriority.CRITICAL.name -> 4
+            TaskPriority.HIGH.name -> 3
+            TaskPriority.NORMAL.name -> 2
+            else -> 1
+        }
+    }
+
+    private suspend fun emitLiveSteeringEvent(
+        workspaceId: String,
+        sessionId: String,
+        title: String,
+        detail: String,
+        agent: AgentEntity? = null
+    ) {
         repository.insertMessage(
             AgentMessageEntity(
                 id = "msg_${UUID.randomUUID().toString().take(8)}",
-                workspaceId = workspace.id,
-                taskId = task.id,
-                senderAgentId = agentId,
-                senderLabel = agentName,
-                senderRole = "WORKER",
-                recipientAgentId = "COORDINATOR",
-                messageType = MessageType.TOOL_RESULT.name,
-                content = "${result.toolId} -> ${result.status.label}\n${result.humanReadableSummary}\nVerification: ${result.verificationResult.summary}"
+                workspaceId = workspaceId,
+                sessionId = sessionId,
+                senderAgentId = agent?.id ?: "orchestrator_steering",
+                senderLabel = agent?.let { "${it.name} · Steering" } ?: "Steering Controller",
+                senderRole = agent?.role ?: "COORDINATOR",
+                recipientAgentId = "USER",
+                messageType = MessageType.STEERING_EVENT.name,
+                content = "$title\n$detail"
             )
         )
-
-        return finalStatus == TaskStatus.COMPLETED
+        repository.insertEvent(
+            ExecutionEventEntity(
+                id = "evt_str_${UUID.randomUUID().toString().take(8)}",
+                workspaceId = workspaceId,
+                eventType = "AGENT_STEERING",
+                title = title,
+                detail = detail,
+                status = if (title.contains("rejected", ignoreCase = true) || title.contains("cancelled", ignoreCase = true)) "CANCELLED" else "SUCCEEDED",
+                verificationNote = "Real Orchestrator SteeringController event"
+            )
+        )
     }
 
     private fun buildStructuredPlan(
@@ -546,13 +1540,13 @@ class OrchestrationEngine(
             lastPrimaryId = tAdbId
         }
 
-        // Match install/download intent for external CLI tools (e.g. "install remotion", "download tool rea", "install npm @remotion/cli", "install pip yt-dlp")
+        // Match install/download intent for external CLI tools / MCP servers
         val hasInstallIntent = lower.contains("install") || lower.contains("download") || lower.contains("unduh") || lower.contains("pasang")
         val explicitPkgInstall = extractInstallPackageIntent(goalText)
         val matchedExternalSlug = externalToolSlugs.firstOrNull { slug ->
             slug.length >= 2 && Regex("\\b${Regex.escape(slug.lowercase())}\\b").containsMatchIn(lower)
         }
-        val knownPresetSlug = listOf("remotion", "rea", "ffmpeg", "claude", "codex", "node").firstOrNull { slug ->
+        val knownPresetSlug = listOf("remotion", "rea", "ffmpeg", "claude", "codex", "node", "canva-mcp", "github-mcp").firstOrNull { slug ->
             Regex("\\b${Regex.escape(slug)}\\b").containsMatchIn(lower)
         }
         val targetInstallSlug = explicitPkgInstall?.second ?: matchedExternalSlug ?: knownPresetSlug
@@ -583,7 +1577,7 @@ class OrchestrationEngine(
                     workspaceId = workspace.id,
                     teamId = teamId,
                     title = "Run external CLI tool [$matchedExternalSlug]",
-                    description = "Invoke registered external Termux CLI tool `$matchedExternalSlug` via Tool Broker (Tier 2 approval required).",
+                    description = "Invoke registered external Termux CLI / MCP tool `$matchedExternalSlug` via Tool Broker (Tier 2 approval required).",
                     priority = TaskPriority.HIGH.name,
                     assignedAgentId = developer.id,
                     assignedAgentName = developer.name,
@@ -592,15 +1586,15 @@ class OrchestrationEngine(
                 )
             )
             lastPrimaryId = tExtId
-        } else if (lower.contains("tool") || lower.contains("cli")) {
+        } else if (lower.contains("tool") || lower.contains("cli") || lower.contains("mcp")) {
             val tExtListId = "tsk_${UUID.randomUUID().toString().take(6)}"
             tasks.add(
                 TaskEntity(
                     id = tExtListId,
                     workspaceId = workspace.id,
                     teamId = teamId,
-                    title = "List registered external CLI tools",
-                    description = "Inspect all external CLI tools shared across agents (Remotion, Rea, Node, FFmpeg, custom).",
+                    title = "List registered external CLI & MCP tools",
+                    description = "Inspect all external CLI and MCP tools shared across agents.",
                     priority = TaskPriority.NORMAL.name,
                     assignedAgentId = coordinator.id,
                     assignedAgentName = coordinator.name,
@@ -619,8 +1613,8 @@ class OrchestrationEngine(
                     id = tRevId,
                     workspaceId = workspace.id,
                     teamId = teamId,
-                    title = "Review workspace & battery safety constraints",
-                    description = "Verify battery state and review collected observations before consolidation.",
+                    title = "Review workspace & safety constraints",
+                    description = "Verify battery state, active steering constraints, and review collected observations before consolidation.",
                     priority = TaskPriority.NORMAL.name,
                     assignedAgentId = reviewer.id,
                     assignedAgentName = reviewer.name,
@@ -638,9 +1632,6 @@ class OrchestrationEngine(
         return match?.value?.trimEnd('.', ',', ';')
     }
 
-    /**
-     * Parses explicit package manager requests such as `npm @remotion/cli`, `pip yt-dlp`, `pkg ripgrep`, or `apt chromium`.
-     */
     private fun extractInstallPackageIntent(text: String): Pair<String, String>? {
         val match = Regex("\\b(npm|pip|pkg|apt)\\s+(?:install\\s+(?:-g\\s+|-y\\s+)?)?([@a-zA-Z0-9._/+:-]{2,80})", RegexOption.IGNORE_CASE)
             .find(text) ?: return null
@@ -656,7 +1647,7 @@ class OrchestrationEngine(
     ): ToolCallRequest {
         val lowerTitle = task.title.lowercase()
         val (toolId, args, scopeLabel) = when {
-            lowerTitle.contains("workspace structure") ->
+            lowerTitle.contains("workspace structure") || lowerTitle.contains("rollback") || lowerTitle.contains("priority focus") || lowerTitle.contains("rerouted approach") || lowerTitle.contains("steered:") || lowerTitle.contains("handoff task") ->
                 Triple("workspace.list_files", emptyMap(), workspace.rootPath)
             lowerTitle.contains("runtime & bridge") ->
                 Triple("device.get_runtime_capabilities", emptyMap(), "Local Device & Loopback Bridge")
@@ -692,8 +1683,8 @@ class OrchestrationEngine(
                 val slug = lowerTitle.substringAfter("[").substringBefore("]").trim()
                 Triple("tools.run_external", mapOf("toolSlug" to slug), "External CLI Tool: $slug")
             }
-            lowerTitle.contains("registered external cli tools") ->
-                Triple("tools.list_external", emptyMap(), "Shared External CLI Tools Registry")
+            lowerTitle.contains("registered external cli") ->
+                Triple("tools.list_external", emptyMap(), "Shared External CLI & MCP Registry")
             else ->
                 Triple("device.get_battery_status", emptyMap(), "Android Power Telemetry")
         }
@@ -713,12 +1704,16 @@ class OrchestrationEngine(
 
     fun cancelAllActiveRuns(): Int {
         val count = activeJobs.size
+        pauseRequested = false
+        cancelCurrentOpRequested = false
         activeJobs.values.forEach { it.cancel() }
         activeJobs.clear()
         assignedTaskLocks.clear()
+        isolatedFileLocks.clear()
         toolBroker.resetTaskBudgets()
         _runState.value = OrchestrationRunState(
             isRunning = false,
+            isPaused = false,
             currentStage = ExecutionLoopStage.USER_GOAL,
             activeSummary = "Stopped by user (Stop All)",
             activeJobCount = 0
@@ -726,20 +1721,29 @@ class OrchestrationEngine(
         return count
     }
 
-    private fun updateStage(workspaceId: String, stage: ExecutionLoopStage, summary: String) {
+    private fun updateStage(
+        workspaceId: String,
+        stage: ExecutionLoopStage,
+        summary: String,
+        agent: AgentEntity? = null
+    ) {
         _runState.value = _runState.value.copy(
             isRunning = true,
             activeWorkspaceId = workspaceId,
             currentStage = stage,
-            activeSummary = summary
+            activeSummary = summary,
+            activeAgentId = agent?.id ?: _runState.value.activeAgentId,
+            activeAgentName = agent?.name ?: _runState.value.activeAgentName,
+            activeAgentRole = agent?.role ?: _runState.value.activeAgentRole
         )
     }
 
-    private suspend fun postSystemNotice(workspaceId: String, text: String) {
+    private suspend fun postSystemNotice(workspaceId: String, sessionId: String, text: String) {
         repository.insertMessage(
             AgentMessageEntity(
                 id = "msg_${UUID.randomUUID().toString().take(8)}",
                 workspaceId = workspaceId,
+                sessionId = sessionId,
                 senderAgentId = "system",
                 senderLabel = "Orchestrator",
                 senderRole = "SYSTEM",

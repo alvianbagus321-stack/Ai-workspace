@@ -23,6 +23,32 @@ enum class DeviceAccessMode(val code: String, val label: String, val description
     )
 }
 
+enum class AgentPermissionPreset(
+    val label: String,
+    val shortLabel: String,
+    val summary: String,
+    val alignedAccessMode: DeviceAccessMode
+) {
+    SANDBOXED(
+        label = "Sandboxed",
+        shortLabel = "Sandboxed",
+        summary = "Strict workspace sandbox: read/audit freely, blocks file deletion, installs, and external app actions; confirms every write.",
+        alignedAccessMode = DeviceAccessMode.WORKSPACE_ONLY
+    ),
+    ASK_PERMISSION(
+        label = "Ask Permission",
+        shortLabel = "Ask First",
+        summary = "Balanced default: agents read freely and ask your approval before edits, commands, installs, or device control.",
+        alignedAccessMode = DeviceAccessMode.ASSISTED_DEVICE_CONTROL
+    ),
+    FULL_ACCESS(
+        label = "Full Access",
+        shortLabel = "Full Access",
+        summary = "Fast autonomous mode: unlocks Mode D and auto-approves routine Tier 0–2 workspace, CLI & UI steps (password/OTP masking & Stop All remain active).",
+        alignedAccessMode = DeviceAccessMode.USER_APPROVED_AUTOMATION
+    )
+}
+
 enum class RiskTier(val tierNumber: Int, val label: String, val allowsTaskGrant: Boolean) {
     TIER_0_READ_ONLY(0, "Tier 0 · Read-Only", true),
     TIER_1_REVERSIBLE_NAV(1, "Tier 1 · Reversible Nav", true),

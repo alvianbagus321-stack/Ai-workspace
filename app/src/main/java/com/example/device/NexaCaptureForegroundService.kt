@@ -13,6 +13,7 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
+import kotlinx.coroutines.CompletableDeferred
 
 /**
  * Android 14+ (API 34+) compliant MediaProjection foreground service.
@@ -26,6 +27,15 @@ class NexaCaptureForegroundService : Service() {
         const val NOTIFICATION_ID = 4101
         const val ACTION_START = "com.example.action.START_CAPTURE_SERVICE"
         const val ACTION_STOP = "com.example.action.STOP_CAPTURE_SERVICE"
+
+        @Volatile
+        private var foregroundReadySignal: CompletableDeferred<Unit>? = null
+
+        fun prepareStartSignal(): CompletableDeferred<Unit> {
+            val deferred = CompletableDeferred<Unit>()
+            foregroundReadySignal = deferred
+            return deferred
+        }
 
         fun createStartIntent(context: Context): Intent =
             Intent(context, NexaCaptureForegroundService::class.java).setAction(ACTION_START)
@@ -53,6 +63,7 @@ class NexaCaptureForegroundService : Service() {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
+        foregroundReadySignal?.complete(Unit)
         return START_NOT_STICKY
     }
 

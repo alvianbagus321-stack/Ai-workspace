@@ -1,5 +1,6 @@
 package com.example.device
 
+import com.example.core.model.AgentPermissionPreset
 import com.example.core.model.CommandPermissionClass
 import com.example.core.model.DeviceAccessMode
 import com.example.core.model.RiskTier
@@ -54,7 +55,8 @@ class DevicePermissionPolicy {
     fun evaluate(
         request: ToolCallRequest,
         definition: ToolDefinition,
-        activeMode: DeviceAccessMode
+        activeMode: DeviceAccessMode,
+        permissionPreset: AgentPermissionPreset = AgentPermissionPreset.ASK_PERMISSION
     ): PolicyDecision {
         val taskScope = request.taskId ?: request.workspaceId
 
@@ -68,9 +70,14 @@ class DevicePermissionPolicy {
         }
 
         // 2. Enforce DeviceAccessMode gate (Mode A < Mode B < Mode C < Mode D)
-        if (activeMode.ordinal < definition.minimumAccessMode.ordinal) {
+        val effectiveMode = if (permissionPreset == AgentPermissionPreset.SANDBOXED) {
+            DeviceAccessMode.WORKSPACE_ONLY
+        } else {
+            activeMode
+        }
+        if (effectiveMode.ordinal < definition.minimumAccessMode.ordinal) {
             return PolicyDecision.BlockDenied(
-                "Tool '${definition.toolId}' requires ${definition.minimumAccessMode.code} (${definition.minimumAccessMode.label}); active mode is ${activeMode.code}."
+                "Tool '${definition.toolId}' requires ${definition.minimumAccessMode.code} (${definition.minimumAccessMode.label}); active mode is ${effectiveMode.code}."
             )
         }
 
@@ -102,7 +109,14 @@ class DevicePermissionPolicy {
             definition.riskTier
         }
 
-        // 5. Tier 3 NEVER auto-approves
+        // 4B. Sandboxed preset strictly blocks Tier 3 high-impact / destructive actions
+        if (permissionPreset == AgentPermissionPreset.SANDBOXED && effectiveTier == RiskTier.TIER_3_HIGH_IMPACT) {
+            return PolicyDecision.BlockDenied(
+                "Blocked in Sandboxed mode: '${definition.displayName}' is a Tier 3 high-impact action. Switch to Ask Permission or Full Access to request approval."
+            )
+        }
+
+        // 5. Tier 3 NEVER auto-approves (even in Full Access, high-impact actions require explicit tap)
         if (effectiveTier == RiskTier.TIER_3_HIGH_IMPACT) {
             return PolicyDecision.RequireUserApproval(
                 effectiveTier = RiskTier.TIER_3_HIGH_IMPACT,
@@ -116,6 +130,11 @@ class DevicePermissionPolicy {
             return PolicyDecision.AllowImmediately
         }
 
+        // 6B. Full Access preset auto-approves routine Tier 1 & Tier 2 workspace/CLI/navigation actions
+        if (permissionPreset == AgentPermissionPreset.FULL_ACCESS) {
+            return PolicyDecision.AllowImmediately
+        }
+
         // 7. Check existing task-scoped approval for eligible Tier 1 / Tier 2 tools
         val grantKey = "$taskScope|${definition.toolId}"
         if (taskApprovals.contains(grantKey)) {
@@ -123,14 +142,14 @@ class DevicePermissionPolicy {
         }
 
         // 8. Mode C allows Tier 1 reversible navigation after approval; Mode D may allow Tier 1 directly
-        if (effectiveTier == RiskTier.TIER_1_REVERSIBLE_NAV && activeMode == DeviceAccessMode.USER_APPROVED_AUTOMATION) {
+        if (effectiveTier == RiskTier.TIER_1_REVERSIBLE_NAV && effectiveMode == DeviceAccessMode.USER_APPROVED_AUTOMATION) {
             return PolicyDecision.AllowImmediately
         }
 
         return PolicyDecision.RequireUserApproval(
             effectiveTier = effectiveTier,
             reason = "${effectiveTier.label} action requires user confirmation.",
-            allowTaskGrant = effectiveTier.allowsTaskGrant
+            allowTaskGrant = effectiveTier.allowsTaskGrant && permissionPreset != AgentPermissionPreset.SANDBOXED
         )
     }
 }

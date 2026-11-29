@@ -13,6 +13,7 @@ import com.example.core.database.AgentSkillEntity
 import com.example.core.database.AgentTeamEntity
 import com.example.core.database.ApprovalRequestEntity
 import com.example.core.database.AuthProfileEntity
+import com.example.core.database.ChatSessionEntity
 import com.example.core.database.ExecutionEventEntity
 import com.example.core.database.ExternalToolEntity
 import com.example.core.database.NexaDatabase
@@ -21,6 +22,7 @@ import com.example.core.database.PromptInstructionEntity
 import com.example.core.database.TaskEntity
 import com.example.core.database.WorkspaceEntity
 import com.example.core.model.AccentTheme
+import com.example.core.model.AgentPermissionPreset
 import com.example.core.model.AgentRole
 import com.example.core.model.ApprovalDecision
 import com.example.core.model.AuthState
@@ -37,6 +39,9 @@ import com.example.core.preferences.NexaSettings
 import com.example.core.security.KeystoreSecretManager
 import com.example.device.AccessibilityRuntimeState
 import com.example.device.AndroidIntentController
+import com.example.device.AttachmentKind
+import com.example.device.AttachmentResolver
+import com.example.device.ChatAttachmentItem
 import com.example.device.DevicePermissionPolicy
 import com.example.device.DevicePermissionSnapshot
 import com.example.device.DevicePermissionsManager
@@ -56,10 +61,17 @@ import com.example.execution.termux.TermuxBridgeClient
 import com.example.execution.termux.TermuxBridgeScriptProvider
 import com.example.execution.termux.TermuxEnvironmentDetector
 import com.example.execution.termux.TermuxEnvironmentStatus
+import com.example.core.model.TaskPriority
+import com.example.orchestration.AgentHandoffPackage
 import com.example.orchestration.FeasibilityMatrixProvider
 import com.example.orchestration.OrchestrationEngine
 import com.example.orchestration.OrchestrationRunState
+import com.example.orchestration.PlanVersionSnapshot
+import com.example.orchestration.SteeringInstructionRecord
+import com.example.orchestration.SteeringType
 import com.example.orchestration.StopAllReport
+import com.example.orchestration.WorkspaceCheckpointSnapshot
+import com.example.ui.screens.McpServerTemplate
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -104,6 +116,7 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
     val skillRepositoryManager = SkillRepositoryManager(repository, sharedSkillsRoot)
     val elevatedBridgeManager = ElevatedBridgeManager(appContext, termuxBridgeClient)
     val devicePermissionsManager = DevicePermissionsManager(appContext)
+    val attachmentResolver = AttachmentResolver(appContext)
 
     private val antigravityAdapter = AntigravityRuntimeAdapter()
     private val openCodeAdapter = OpenCodeRuntimeAdapter()
@@ -166,6 +179,12 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val orchestrationRunState: StateFlow<OrchestrationRunState> = orchestrationEngine.runState
+    val steeringRecords: StateFlow<List<SteeringInstructionRecord>> = orchestrationEngine.steeringController.steeringRecords
+    val planVersions: StateFlow<List<PlanVersionSnapshot>> = orchestrationEngine.steeringController.planVersions
+    val activeConstraintsByWorkspace: StateFlow<Map<String, List<String>>> = orchestrationEngine.steeringController.activeConstraintsByWorkspace
+    val agentHandoffs: StateFlow<List<AgentHandoffPackage>> = orchestrationEngine.steeringController.handoffs
+    val workspaceCheckpoints: StateFlow<List<WorkspaceCheckpointSnapshot>> = orchestrationEngine.steeringController.checkpoints
+    val pendingRollbackConfirmation: StateFlow<SteeringInstructionRecord?> = orchestrationEngine.steeringController.pendingRollbackConfirmation
     val accessibilityState: StateFlow<AccessibilityRuntimeState> = NexaAccessibilityService.state
     val screenCaptureState: StateFlow<ScreenCaptureState> = ScreenCaptureController.state
 
@@ -196,6 +215,15 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
     private val _toastBanner = MutableStateFlow<String?>(null)
     val toastBanner: StateFlow<String?> = _toastBanner.asStateFlow()
 
+    private val _pendingAttachments = MutableStateFlow<List<ChatAttachmentItem>>(emptyList())
+    val pendingAttachments: StateFlow<List<ChatAttachmentItem>> = _pendingAttachments.asStateFlow()
+
+    private val _recentAttachments = MutableStateFlow<List<ChatAttachmentItem>>(emptyList())
+    val recentAttachments: StateFlow<List<ChatAttachmentItem>> = _recentAttachments.asStateFlow()
+
+    private val _attachmentError = MutableStateFlow<String?>(null)
+    val attachmentError: StateFlow<String?> = _attachmentError.asStateFlow()
+
     private val _bridgeTokenPreview = MutableStateFlow(secretManager.getRedactedTokenPreview())
     val bridgeTokenPreview: StateFlow<String> = _bridgeTokenPreview.asStateFlow()
 
@@ -215,20 +243,77 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
             refreshPermissionSnapshot()
         }
         viewModelScope.launch {
-            settings.collect { cfg ->
-                _permissionSnapshot.value = devicePermissionsManager.inspect(
-                    savedStorageTreeUri = cfg.grantedStorageTreeUri,
-                    savedStorageLabel = cfg.grantedStorageLabel,
-                    accessibilityConnected = accessibilityState.value.serviceConnected
-                )
-            }
+            combine(settings, accessibilityState) { cfg, a11y -> cfg to a11y }
+                .collect { (cfg, a11y) ->
+                    termuxBridgeClient.defaultProfileId = cfg.activeProfileId
+                    toolBroker.activePermissionPreset = cfg.agentPermissionPreset
+                    _permissionSnapshot.value = devicePermissionsManager.inspect(
+                        savedStorageTreeUri = cfg.grantedStorageTreeUri,
+                        savedStorageLabel = cfg.grantedStorageLabel,
+                        accessibilityConnected = a11y.serviceConnected
+                    )
+                }
         }
     }
 
     fun observeWorkspaceMessages(workspaceId: String) = repository.observeMessagesForWorkspace(workspaceId)
+    fun observeWorkspaceSessions(workspaceId: String) = repository.observeSessionsForWorkspace(workspaceId)
+    fun observeSessionMessages(workspaceId: String, sessionId: String) =
+        repository.observeMessagesForSession(workspaceId, sessionId)
     fun observeWorkspaceTasks(workspaceId: String) = repository.observeTasksForWorkspace(workspaceId)
     fun observeWorkspaceEvents(workspaceId: String) = repository.observeWorkspaceEvents(workspaceId)
     fun observeTeamAgents(teamId: String): Flow<List<AgentEntity>> = repository.observeAgentsByTeam(teamId)
+
+    fun ensureDefaultSession(workspaceId: String) {
+        viewModelScope.launch {
+            repository.ensureDefaultSessionForWorkspace(workspaceId)
+        }
+    }
+
+    fun createChatSession(
+        workspaceId: String,
+        title: String,
+        selectedAgent: AgentEntity?,
+        onCreated: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val session = repository.createChatSession(
+                workspaceId = workspaceId,
+                title = title,
+                selectedAgentId = selectedAgent?.id,
+                selectedAgentName = selectedAgent?.let { "${it.name} (${it.role})" } ?: "Auto (Squad Coordinator)"
+            )
+            onCreated(session.id)
+            _toastBanner.value = "Sesi chat '${session.title}' dibuat."
+        }
+    }
+
+    fun selectAgentForSession(session: ChatSessionEntity, selectedAgent: AgentEntity?) {
+        viewModelScope.launch {
+            val label = selectedAgent?.let { "${it.name} (${it.role})" } ?: "Auto (Squad Coordinator)"
+            repository.updateChatSession(
+                session.copy(
+                    selectedAgentId = selectedAgent?.id,
+                    selectedAgentName = label
+                )
+            )
+            _toastBanner.value = "Agent sesi '${session.title}' diubah ke $label."
+        }
+    }
+
+    fun deleteChatSession(workspaceId: String, sessionId: String) {
+        viewModelScope.launch {
+            repository.deleteChatSession(workspaceId, sessionId)
+            _toastBanner.value = "Sesi chat dihapus."
+        }
+    }
+
+    fun clearSessionChat(workspaceId: String, sessionId: String) {
+        viewModelScope.launch {
+            repository.clearSessionMessages(workspaceId, sessionId)
+            _toastBanner.value = "Riwayat sesi chat dibersihkan."
+        }
+    }
 
     fun clearBanner() {
         _toastBanner.value = null
@@ -313,6 +398,59 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repository.archiveWorkspace(id)
             _toastBanner.value = "Workspace archived."
+        }
+    }
+
+    fun deleteWorkspace(workspace: WorkspaceEntity) {
+        viewModelScope.launch {
+            repository.deleteWorkspacePermanently(workspace.id)
+            runCatching {
+                val rootCanon = workspacesRoot.canonicalFile
+                val targetCanon = File(workspace.rootPath).canonicalFile
+                if (targetCanon != rootCanon && targetCanon.path.startsWith(rootCanon.path + File.separator)) {
+                    targetCanon.deleteRecursively()
+                }
+            }
+            _toastBanner.value = "Deleted project '${workspace.name}' permanently."
+        }
+    }
+
+    fun clearWorkspaceChat(workspaceId: String) {
+        viewModelScope.launch {
+            repository.clearWorkspaceMessages(workspaceId)
+            _toastBanner.value = "Cleared agent chat history."
+        }
+    }
+
+    fun deleteTask(taskId: String) {
+        viewModelScope.launch {
+            repository.deleteTask(taskId)
+            _toastBanner.value = "Deleted task."
+        }
+    }
+
+    fun openOrCreateChatWorkspace(teamId: String? = null, onReady: (String) -> Unit) {
+        viewModelScope.launch {
+            val current = workspaces.value
+            val matched = if (teamId != null) {
+                current.firstOrNull { it.defaultTeamId == teamId } ?: current.firstOrNull()
+            } else {
+                current.firstOrNull()
+            }
+            if (matched != null) {
+                if (teamId != null && matched.defaultTeamId != teamId) {
+                    repository.updateWorkspace(matched.copy(defaultTeamId = teamId))
+                }
+                onReady(matched.id)
+            } else {
+                val assignedTeamId = teamId ?: teams.value.firstOrNull()?.id
+                val created = repository.createWorkspace(
+                    name = "My First Workspace",
+                    instructions = "Collaborate clearly, ask approval before risky actions, and verify outputs.",
+                    defaultTeamId = assignedTeamId
+                )
+                onReady(created.id)
+            }
         }
     }
 
@@ -413,19 +551,310 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun submitGoalToCoordinator(workspace: WorkspaceEntity, goalText: String) {
-        if (goalText.isBlank()) return
+    fun addUriAttachments(uris: List<Uri>, kind: AttachmentKind) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            _attachmentError.value = null
+            val resolvedItems = mutableListOf<ChatAttachmentItem>()
+            uris.forEach { uri ->
+                val res = attachmentResolver.resolveContentUri(uri, kind)
+                if (res.isSuccess) {
+                    resolvedItems.add(res.getOrThrow())
+                } else {
+                    val err = res.exceptionOrNull()?.message ?: "File tidak dapat diakses melalui ContentResolver."
+                    _attachmentError.value = err
+                    _toastBanner.value = err
+                }
+            }
+            if (resolvedItems.isNotEmpty()) {
+                val existingUris = _pendingAttachments.value.map { it.uriString }.toSet()
+                val newOnes = resolvedItems.filter { it.uriString !in existingUris }
+                _pendingAttachments.value = _pendingAttachments.value + newOnes
+                recordRecentAttachments(newOnes)
+            }
+        }
+    }
+
+    fun addFolderUriAttachment(treeUri: Uri) {
+        viewModelScope.launch {
+            _attachmentError.value = null
+            val res = attachmentResolver.resolveFolderTreeUri(treeUri)
+            if (res.isSuccess) {
+                val item = res.getOrThrow()
+                if (_pendingAttachments.value.none { it.uriString == item.uriString }) {
+                    _pendingAttachments.value = _pendingAttachments.value + item
+                    recordRecentAttachments(listOf(item))
+                }
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "Folder SAF tidak dapat diakses."
+                _attachmentError.value = err
+                _toastBanner.value = err
+            }
+        }
+    }
+
+    fun addWorkspaceFileAttachment(workspaceRootPath: String, node: WorkspaceFileNode) {
+        viewModelScope.launch {
+            _attachmentError.value = null
+            val res = attachmentResolver.resolveWorkspaceFile(workspaceRootPath, node)
+            if (res.isSuccess) {
+                val item = res.getOrThrow()
+                if (_pendingAttachments.value.none { it.uriString == item.uriString }) {
+                    _pendingAttachments.value = _pendingAttachments.value + item
+                    recordRecentAttachments(listOf(item))
+                }
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "File workspace tidak dapat diakses."
+                _attachmentError.value = err
+                _toastBanner.value = err
+            }
+        }
+    }
+
+    fun addRecentAttachment(item: ChatAttachmentItem) {
+        _attachmentError.value = null
+        if (_pendingAttachments.value.none { it.uriString == item.uriString }) {
+            _pendingAttachments.value = _pendingAttachments.value + item
+        }
+    }
+
+    fun removePendingAttachment(attachmentId: String) {
+        _pendingAttachments.value = _pendingAttachments.value.filterNot { it.id == attachmentId }
+    }
+
+    fun clearPendingAttachments() {
+        _pendingAttachments.value = emptyList()
+    }
+
+    fun clearAttachmentError() {
+        _attachmentError.value = null
+    }
+
+    private fun recordRecentAttachments(items: List<ChatAttachmentItem>) {
+        if (items.isEmpty()) return
+        val merged = (items + _recentAttachments.value)
+            .distinctBy { it.uriString }
+            .take(15)
+        _recentAttachments.value = merged
+    }
+
+    private fun consumeResolvedAttachmentsBlock(): String {
+        val current = _pendingAttachments.value
+        if (current.isEmpty()) return ""
+        _pendingAttachments.value = emptyList()
+        _attachmentError.value = null
+        return attachmentResolver.formatAttachmentsForAgentContext(current)
+    }
+
+    fun submitGoalToCoordinator(
+        workspace: WorkspaceEntity,
+        goalText: String,
+        sessionId: String = "session_default",
+        targetAgentId: String? = null
+    ) {
+        val attachmentBlock = consumeResolvedAttachmentsBlock()
+        if (goalText.isBlank() && attachmentBlock.isBlank()) return
+        val fullGoalText = buildString {
+            if (goalText.isNotBlank()) {
+                append(goalText.trim())
+            } else {
+                append("Analisis dan proses lampiran berikut.")
+            }
+            if (attachmentBlock.isNotBlank()) {
+                append("\n\n")
+                append(attachmentBlock)
+            }
+        }
         val teamId = workspace.defaultTeamId ?: teams.value.firstOrNull()?.id ?: return
         val cfg = settings.value
         orchestrationEngine.dispatchUserGoal(
             workspace = workspace,
             teamId = teamId,
-            goalText = goalText,
+            goalText = fullGoalText,
+            activeAccessMode = cfg.deviceAccessMode,
+            maxConcurrency = cfg.maxConcurrentAgents,
+            bridgePort = cfg.bridgePort,
+            linuxMode = cfg.linuxEnvironmentMode,
+            sessionId = sessionId,
+            targetAgentId = targetAgentId
+        )
+    }
+
+    fun submitSteeringInstruction(
+        workspace: WorkspaceEntity,
+        instruction: String,
+        explicitType: SteeringType? = null,
+        priority: TaskPriority = TaskPriority.HIGH,
+        targetAgentId: String? = null,
+        targetAgentName: String? = null,
+        sessionId: String = "session_default"
+    ) {
+        val attachmentBlock = consumeResolvedAttachmentsBlock()
+        if (instruction.isBlank() && attachmentBlock.isBlank()) return
+        val fullInstruction = buildString {
+            if (instruction.isNotBlank()) {
+                append(instruction.trim())
+            } else {
+                append("Gunakan referensi lampiran baru ini dalam eksekusi saat ini.")
+            }
+            if (attachmentBlock.isNotBlank()) {
+                append("\n\n")
+                append(attachmentBlock)
+            }
+        }
+        val teamId = workspace.defaultTeamId ?: teams.value.firstOrNull()?.id ?: return
+        val cfg = settings.value
+        orchestrationEngine.submitSteeringInstruction(
+            workspace = workspace,
+            teamId = teamId,
+            sessionId = sessionId,
+            instruction = fullInstruction,
+            explicitType = explicitType,
+            priority = priority,
+            targetAgentId = targetAgentId,
+            targetAgentName = targetAgentName,
             activeAccessMode = cfg.deviceAccessMode,
             maxConcurrency = cfg.maxConcurrentAgents,
             bridgePort = cfg.bridgePort,
             linuxMode = cfg.linuxEnvironmentMode
         )
+    }
+
+    fun pauseActiveRun(workspaceId: String, sessionId: String = "session_default") {
+        orchestrationEngine.pauseActiveRun(workspaceId, sessionId)
+    }
+
+    fun resumeActiveRun(workspaceId: String, sessionId: String = "session_default") {
+        orchestrationEngine.resumeActiveRun(workspaceId, sessionId)
+    }
+
+    fun cancelCurrentOperation(
+        workspaceId: String,
+        sessionId: String = "session_default",
+        reason: String = "Cancelled current operation via Run Toolbar"
+    ) {
+        orchestrationEngine.cancelCurrentOperation(workspaceId, sessionId, reason)
+    }
+
+    fun confirmPendingRollback(workspace: WorkspaceEntity, sessionId: String = "session_default") {
+        val teamId = workspace.defaultTeamId ?: teams.value.firstOrNull()?.id ?: return
+        orchestrationEngine.confirmPendingRollback(workspace, teamId, sessionId)
+    }
+
+    fun dismissPendingRollback(workspaceId: String, sessionId: String = "session_default") {
+        orchestrationEngine.dismissPendingRollback(workspaceId, sessionId)
+    }
+
+    fun installMcpTemplate(
+        workspace: WorkspaceEntity?,
+        template: McpServerTemplate,
+        apiToken: String
+    ) {
+        viewModelScope.launch {
+            val existing = repository.getExternalToolBySlug(template.slug)
+            val envDesc = if (template.envKeyName != null && apiToken.isNotBlank()) {
+                " [${template.envKeyName} configured]"
+            } else ""
+            val entity = ExternalToolEntity(
+                id = existing?.id ?: "mcp_${template.slug.replace(Regex("[^a-z0-9]+"), "_")}",
+                name = template.name,
+                slug = template.slug,
+                category = "MCP Server",
+                binaryCommand = template.command,
+                defaultArgs = template.args,
+                installCommand = template.installCommand,
+                skillUrl = null,
+                description = template.description + envDesc,
+                installedInTermux = existing?.installedInTermux ?: false,
+                detectedPath = existing?.detectedPath,
+                installedByAgent = if (apiToken.isNotBlank() && template.envKeyName != null) {
+                    "${template.envKeyName}=${apiToken.take(4)}***"
+                } else existing?.installedByAgent,
+                sharedWithAllAgents = true,
+                enabled = true
+            )
+            repository.upsertExternalTool(entity)
+            val targetWorkspace = workspace ?: workspaces.value.firstOrNull()
+            if (targetWorkspace != null) {
+                writeWorkspaceMcpJson(targetWorkspace, template.slug, template.envKeyName, apiToken)
+                refreshWorkspaceFiles(targetWorkspace.rootPath)
+                _toastBanner.value = "MCP '${template.name}' aktif & ditulis ke ${targetWorkspace.name}/mcp.json!"
+            } else {
+                _toastBanner.value = "MCP '${template.name}' diaktifkan untuk semua agent."
+            }
+        }
+    }
+
+    fun addCustomMcpServer(
+        workspace: WorkspaceEntity?,
+        name: String,
+        binary: String,
+        args: String,
+        envVar: String,
+        description: String
+    ) {
+        if (name.isBlank() || binary.isBlank()) return
+        viewModelScope.launch {
+            val baseSlug = name.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-').ifBlank { "custom" }
+            val slug = if (baseSlug.endsWith("-mcp")) baseSlug else "$baseSlug-mcp"
+            val entity = ExternalToolEntity(
+                id = "mcp_${UUID.randomUUID().toString().take(8)}",
+                name = name.trim(),
+                slug = slug,
+                category = "MCP Server",
+                binaryCommand = binary.trim(),
+                defaultArgs = args.trim(),
+                installCommand = "",
+                skillUrl = null,
+                description = description.ifBlank { "Custom MCP Server ($binary $args)" },
+                installedInTermux = false,
+                installedByAgent = envVar.takeIf { it.contains("=") },
+                sharedWithAllAgents = true,
+                enabled = true
+            )
+            repository.upsertExternalTool(entity)
+            val targetWorkspace = workspace ?: workspaces.value.firstOrNull()
+            if (targetWorkspace != null) {
+                val envKey = envVar.substringBefore("=").trim().takeIf { envVar.contains("=") }
+                val envVal = envVar.substringAfter("=").trim().takeIf { envVar.contains("=") }.orEmpty()
+                writeWorkspaceMcpJson(targetWorkspace, slug, envKey, envVal)
+                refreshWorkspaceFiles(targetWorkspace.rootPath)
+                _toastBanner.value = "Custom MCP '$name' ditulis ke ${targetWorkspace.name}/mcp.json!"
+            } else {
+                _toastBanner.value = "Custom MCP '$name' ditambahkan."
+            }
+        }
+    }
+
+    private suspend fun writeWorkspaceMcpJson(
+        workspace: WorkspaceEntity,
+        updatedSlug: String,
+        envKey: String?,
+        envValue: String
+    ) {
+        val allMcp = repository.getAllExternalTools().filter {
+            it.enabled && (it.category.contains("MCP", ignoreCase = true) || it.slug.endsWith("-mcp"))
+        }
+        val serversBlock = allMcp.joinToString(",\n") { tool ->
+            val rawArgs = tool.defaultArgs
+                .replace(".", workspace.rootPath)
+                .split(Regex("\\s+"))
+                .filter { it.isNotBlank() }
+            val argsJson = rawArgs.joinToString(", ") { "\"${it.replace("\"", "\\\"")}\"" }
+            val envLine = if (tool.slug == updatedSlug && !envKey.isNullOrBlank() && envValue.isNotBlank()) {
+                ",\n      \"env\": { \"$envKey\": \"${envValue.replace("\"", "\\\"")}\" }"
+            } else if (!tool.installedByAgent.isNullOrBlank() && tool.installedByAgent.contains("=")) {
+                val k = tool.installedByAgent.substringBefore("=")
+                val v = tool.installedByAgent.substringAfter("=")
+                ",\n      \"env\": { \"$k\": \"${v.replace("\"", "\\\"")}\" }"
+            } else ""
+            """    "${tool.slug}": {
+      "command": "${tool.binaryCommand}",
+      "args": [$argsJson]$envLine
+    }"""
+        }
+        val jsonContent = "{\n  \"mcpServers\": {\n$serversBlock\n  }\n}\n"
+        workspaceFileManager.writeFile(workspace.rootPath, "mcp.json", jsonContent)
     }
 
     fun runConsoleCommand(workspace: WorkspaceEntity, rawCommand: String) {
@@ -615,6 +1044,13 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun deleteTeam(team: AgentTeamEntity) {
+        viewModelScope.launch {
+            repository.deleteTeam(team.id)
+            _toastBanner.value = "Deleted squad '${team.name}'."
+        }
+    }
+
     fun rotateBridgeToken() {
         secretManager.rotateBridgeToken()
         _bridgeTokenPreview.value = secretManager.getRedactedTokenPreview()
@@ -625,6 +1061,12 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
         TermuxBridgeScriptProvider.generateSetupCommands(
             port = settings.value.bridgePort,
             tokenPlaceholder = secretManager.getOrCreateBridgeToken()
+        )
+
+    fun getBridgeOnePasteInstaller(): String =
+        TermuxBridgeScriptProvider.generateOnePasteInstallerCommand(
+            port = settings.value.bridgePort,
+            token = secretManager.getOrCreateBridgeToken()
         )
 
     fun getBridgeScriptSource(): String = TermuxBridgeScriptProvider.bridgePythonScript
@@ -641,10 +1083,43 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
     fun setLiquidGlassEnabled(enabled: Boolean) = viewModelScope.launch { preferences.setLiquidGlassEnabled(enabled) }
     fun setReducedMotion(enabled: Boolean) = viewModelScope.launch { preferences.setReducedMotion(enabled) }
     fun setDeviceAccessMode(mode: DeviceAccessMode) = viewModelScope.launch { preferences.setDeviceAccessMode(mode) }
+    fun setAgentPermissionPreset(preset: AgentPermissionPreset) = viewModelScope.launch {
+        preferences.setAgentPermissionPreset(preset)
+        toolBroker.activePermissionPreset = preset
+        _toastBanner.value = "Agent permission set to ${preset.label} (${preset.alignedAccessMode.code})."
+    }
     fun setElevatedBackendMode(mode: ElevatedBackendMode) = viewModelScope.launch { preferences.setElevatedBackendMode(mode) }
     fun setLinuxEnvironmentMode(mode: LinuxEnvironmentMode) = viewModelScope.launch { preferences.setLinuxEnvironmentMode(mode) }
+    fun setOnboardingCompleted(completed: Boolean) = viewModelScope.launch { preferences.setOnboardingCompleted(completed) }
+    fun selectProfile(profileId: String) = viewModelScope.launch {
+        preferences.setActiveProfile(profileId)
+        _toastBanner.value = "Switched active CLI profile to '$profileId'."
+    }
+    fun addProfile(name: String) = viewModelScope.launch {
+        val created = preferences.addProfile(name)
+        _toastBanner.value = "Created & activated isolated profile '$created'."
+    }
+    fun removeProfile(profileId: String) = viewModelScope.launch {
+        preferences.removeProfile(profileId)
+        _toastBanner.value = "Removed profile '$profileId'."
+    }
+    fun getProfileLoginCommand(profileId: String): String =
+        TermuxBridgeScriptProvider.generateProfileLoginCommand(profileId)
     fun setBridgePort(port: Int) = viewModelScope.launch { preferences.setBridgePort(port) }
     fun setMaxConcurrentAgents(limit: Int) = viewModelScope.launch { preferences.setMaxConcurrentAgents(limit) }
+
+    fun startSavedBridgeViaRunCommand() {
+        val result = termuxDetector.startSavedBridgeViaRunCommand()
+        _toastBanner.value = if (result.isSuccess) {
+            "Started Termux bridge via RUN_COMMAND. Probing connection..."
+        } else {
+            result.exceptionOrNull()?.message ?: "Run 1-Paste Setup inside Termux first to create ~/.nexa-bridge/start.sh."
+        }
+        viewModelScope.launch {
+            kotlinx.coroutines.delay(2200)
+            refreshTermuxAndBridge()
+        }
+    }
 
     // Elevated Termux Wireless ADB & Shizuku actions
     fun connectWirelessAdb(host: String, port: Int) {

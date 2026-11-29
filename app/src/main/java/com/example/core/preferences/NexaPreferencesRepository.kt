@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.core.model.AccentTheme
+import com.example.core.model.AgentPermissionPreset
 import com.example.core.model.DeviceAccessMode
 import com.example.core.model.ElevatedBackendMode
 import com.example.core.model.LinuxEnvironmentMode
@@ -22,6 +23,7 @@ data class NexaSettings(
     val liquidGlassEnabled: Boolean = true,
     val reducedMotion: Boolean = false,
     val deviceAccessMode: DeviceAccessMode = DeviceAccessMode.WORKSPACE_ONLY,
+    val agentPermissionPreset: AgentPermissionPreset = AgentPermissionPreset.ASK_PERMISSION,
     val elevatedBackendMode: ElevatedBackendMode = ElevatedBackendMode.TERMUX_STANDARD,
     val linuxEnvironmentMode: LinuxEnvironmentMode = LinuxEnvironmentMode.TERMUX_NATIVE,
     val adbHost: String = "127.0.0.1",
@@ -31,7 +33,11 @@ data class NexaSettings(
     val accessibilityPaused: Boolean = true,
     val retainScreenshots: Boolean = false,
     val grantedStorageTreeUri: String? = null,
-    val grantedStorageLabel: String? = null
+    val grantedStorageLabel: String? = null,
+    val activeProfileId: String = "default",
+    val savedProfiles: List<String> = listOf("default", "work", "personal"),
+    val onboardingCompleted: Boolean = false,
+    val isHydrated: Boolean = false
 )
 
 class NexaPreferencesRepository(private val context: Context) {
@@ -42,6 +48,7 @@ class NexaPreferencesRepository(private val context: Context) {
         val LIQUID_GLASS = booleanPreferencesKey("liquid_glass_enabled")
         val REDUCED_MOTION = booleanPreferencesKey("reduced_motion")
         val DEVICE_ACCESS_MODE = stringPreferencesKey("device_access_mode")
+        val AGENT_PERMISSION_PRESET = stringPreferencesKey("agent_permission_preset")
         val ELEVATED_BACKEND_MODE = stringPreferencesKey("elevated_backend_mode")
         val LINUX_ENVIRONMENT_MODE = stringPreferencesKey("linux_environment_mode")
         val ADB_HOST = stringPreferencesKey("adb_host")
@@ -52,6 +59,9 @@ class NexaPreferencesRepository(private val context: Context) {
         val RETAIN_SCREENSHOTS = booleanPreferencesKey("retain_screenshots")
         val GRANTED_STORAGE_URI = stringPreferencesKey("granted_storage_tree_uri")
         val GRANTED_STORAGE_LABEL = stringPreferencesKey("granted_storage_label")
+        val ACTIVE_PROFILE_ID = stringPreferencesKey("active_profile_id")
+        val SAVED_PROFILES = stringPreferencesKey("saved_profiles")
+        val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
     }
 
     val settingsFlow: Flow<NexaSettings> = context.nexaDataStore.data.map { prefs ->
@@ -65,6 +75,9 @@ class NexaPreferencesRepository(private val context: Context) {
             deviceAccessMode = prefs[Keys.DEVICE_ACCESS_MODE]?.let {
                 runCatching { DeviceAccessMode.valueOf(it) }.getOrNull()
             } ?: DeviceAccessMode.WORKSPACE_ONLY,
+            agentPermissionPreset = prefs[Keys.AGENT_PERMISSION_PRESET]?.let {
+                runCatching { AgentPermissionPreset.valueOf(it) }.getOrNull()
+            } ?: AgentPermissionPreset.ASK_PERMISSION,
             elevatedBackendMode = prefs[Keys.ELEVATED_BACKEND_MODE]?.let {
                 runCatching { ElevatedBackendMode.valueOf(it) }.getOrNull()
             } ?: ElevatedBackendMode.TERMUX_STANDARD,
@@ -78,7 +91,17 @@ class NexaPreferencesRepository(private val context: Context) {
             accessibilityPaused = prefs[Keys.ACCESSIBILITY_PAUSED] ?: true,
             retainScreenshots = prefs[Keys.RETAIN_SCREENSHOTS] ?: false,
             grantedStorageTreeUri = prefs[Keys.GRANTED_STORAGE_URI],
-            grantedStorageLabel = prefs[Keys.GRANTED_STORAGE_LABEL]
+            grantedStorageLabel = prefs[Keys.GRANTED_STORAGE_LABEL],
+            activeProfileId = prefs[Keys.ACTIVE_PROFILE_ID]?.takeIf { it.isNotBlank() } ?: "default",
+            savedProfiles = prefs[Keys.SAVED_PROFILES]
+                ?.split(",")
+                ?.map { it.trim() }
+                ?.filter { it.isNotBlank() }
+                ?.distinct()
+                ?.takeIf { it.isNotEmpty() }
+                ?: listOf("default", "work", "personal"),
+            onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
+            isHydrated = true
         )
     }
 
@@ -100,6 +123,13 @@ class NexaPreferencesRepository(private val context: Context) {
 
     suspend fun setDeviceAccessMode(mode: DeviceAccessMode) {
         context.nexaDataStore.edit { it[Keys.DEVICE_ACCESS_MODE] = mode.name }
+    }
+
+    suspend fun setAgentPermissionPreset(preset: AgentPermissionPreset) {
+        context.nexaDataStore.edit {
+            it[Keys.AGENT_PERMISSION_PRESET] = preset.name
+            it[Keys.DEVICE_ACCESS_MODE] = preset.alignedAccessMode.name
+        }
     }
 
     suspend fun setElevatedBackendMode(mode: ElevatedBackendMode) {
@@ -146,4 +176,50 @@ class NexaPreferencesRepository(private val context: Context) {
             }
         }
     }
+
+    suspend fun setOnboardingCompleted(completed: Boolean) {
+        context.nexaDataStore.edit { it[Keys.ONBOARDING_COMPLETED] = completed }
+    }
+
+    suspend fun setActiveProfile(profileId: String) {
+        val clean = sanitizeProfileId(profileId)
+        context.nexaDataStore.edit { prefs ->
+            val current = prefs[Keys.SAVED_PROFILES]
+                ?.split(",")
+                ?.map { it.trim() }
+                ?.filter { it.isNotBlank() }
+                ?.toMutableList()
+                ?: mutableListOf("default", "work", "personal")
+            if (clean !in current) current.add(clean)
+            prefs[Keys.SAVED_PROFILES] = current.distinct().joinToString(",")
+            prefs[Keys.ACTIVE_PROFILE_ID] = clean
+        }
+    }
+
+    suspend fun addProfile(profileId: String): String {
+        val clean = sanitizeProfileId(profileId)
+        setActiveProfile(clean)
+        return clean
+    }
+
+    suspend fun removeProfile(profileId: String) {
+        val clean = sanitizeProfileId(profileId)
+        if (clean == "default") return
+        context.nexaDataStore.edit { prefs ->
+            val current = prefs[Keys.SAVED_PROFILES]
+                ?.split(",")
+                ?.map { it.trim() }
+                ?.filter { it.isNotBlank() && it != clean }
+                ?.toMutableList()
+                ?: mutableListOf("default")
+            if ("default" !in current) current.add(0, "default")
+            prefs[Keys.SAVED_PROFILES] = current.distinct().joinToString(",")
+            if (prefs[Keys.ACTIVE_PROFILE_ID] == clean) {
+                prefs[Keys.ACTIVE_PROFILE_ID] = "default"
+            }
+        }
+    }
+
+    private fun sanitizeProfileId(raw: String): String =
+        raw.trim().lowercase().replace(Regex("[^a-z0-9_-]"), "-").trim('-').take(24).ifBlank { "default" }
 }

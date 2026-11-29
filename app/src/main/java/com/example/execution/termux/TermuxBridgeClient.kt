@@ -58,6 +58,9 @@ data class BridgeStopAllResult(
 class TermuxBridgeClient(
     private val secretManager: KeystoreSecretManager
 ) {
+    @Volatile
+    var defaultProfileId: String? = null
+
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val moshi: Moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
     private val mapType = Types.newParameterizedType(Map::class.java, String::class.java, Any::class.java)
@@ -130,7 +133,8 @@ class TermuxBridgeClient(
         args: List<String>,
         workingDir: String,
         timeoutSec: Int = 30,
-        linuxMode: LinuxEnvironmentMode = LinuxEnvironmentMode.TERMUX_NATIVE
+        linuxMode: LinuxEnvironmentMode = LinuxEnvironmentMode.TERMUX_NATIVE,
+        profileId: String? = null
     ): BridgeExecResult = withContext(Dispatchers.IO) {
         val effectiveArgs = wrapForLinuxEnvironment(args, linuxMode)
         val validation = WorkspacePathGuard.validateCommandArguments(effectiveArgs)
@@ -146,13 +150,25 @@ class TermuxBridgeClient(
         }
 
         val token = secretManager.getOrCreateBridgeToken()
-        val payload = mapAdapter.toJson(
-            mapOf(
-                "args" to effectiveArgs,
-                "cwd" to workingDir,
-                "timeoutSec" to timeoutSec.coerceIn(1, 120)
-            )
+        val payloadMap = mutableMapOf<String, Any>(
+            "args" to effectiveArgs,
+            "cwd" to workingDir,
+            "timeoutSec" to timeoutSec.coerceIn(1, 120)
         )
+        val safeProfile = (profileId ?: defaultProfileId)
+            ?.trim()
+            ?.lowercase()
+            ?.replace(Regex("[^a-z0-9_-]"), "")
+            ?.takeIf { it.isNotBlank() && it != "default" }
+        if (!safeProfile.isNullOrBlank()) {
+            payloadMap["env"] = mapOf(
+                "XDG_CONFIG_HOME" to "~/.nexa-profiles/$safeProfile/config",
+                "XDG_DATA_HOME" to "~/.nexa-profiles/$safeProfile/data",
+                "XDG_CACHE_HOME" to "~/.nexa-profiles/$safeProfile/cache",
+                "NEXA_PROFILE" to safeProfile
+            )
+        }
+        val payload = mapAdapter.toJson(payloadMap)
         val request = Request.Builder()
             .url("${baseUrl(port)}/exec")
             .header("Authorization", "Bearer $token")

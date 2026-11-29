@@ -22,13 +22,16 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Chat
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Groups
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.PersonAdd
 import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -84,6 +87,8 @@ fun TeamsScreen(
     promptInstructions: List<PromptInstructionEntity>,
     externalTools: List<ExternalToolEntity>,
     onCreateTeam: (name: String, description: String, mode: OrchestrationMode, maxConcurrency: Int) -> Unit,
+    onDeleteTeam: (AgentTeamEntity) -> Unit,
+    onChatWithTeam: (String) -> Unit,
     onAddAgent: (teamId: String, name: String, role: AgentRole, runtimeId: String, modelLabel: String, permissionMode: DeviceAccessMode) -> Unit,
     onRemoveAgent: (String) -> Unit,
     onUpdateTeamMode: (AgentTeamEntity, OrchestrationMode) -> Unit,
@@ -102,14 +107,20 @@ fun TeamsScreen(
     onDeleteExternalTool: (ExternalToolEntity) -> Unit,
     onProbeExternalTool: (ExternalToolEntity) -> Unit,
     onProbeAllExternalTools: () -> Unit,
+    activeWorkspaceName: String = "Starter Project",
+    activeWorkspacePath: String = "/files/workspaces/starter",
+    onInstallMcpTemplate: (template: McpServerTemplate, apiToken: String) -> Unit = { _, _ -> },
+    onAddCustomMcpServer: (name: String, binary: String, args: String, envVar: String, description: String) -> Unit = { _, _, _, _, _ -> },
+    onUseMcpInChat: (String) -> Unit = {},
     contentPadding: PaddingValues
 ) {
     val nexaColors = LocalNexaColors.current
-    var activeSectionIndex by remember { mutableStateOf(0) } // 0=Squads, 1=Tools, 2=Skills, 3=Prompts
+    var activeSectionIndex by remember { mutableStateOf(0) } // 0=Squads, 1=MCP, 2=Tools, 3=Skills, 4=Prompts
     var selectedTeamId by remember(teams) {
         mutableStateOf(teams.firstOrNull()?.id)
     }
     var showCreateTeamDialog by remember { mutableStateOf(false) }
+    var teamPendingDelete by remember { mutableStateOf<AgentTeamEntity?>(null) }
     var addAgentTargetTeamId by remember { mutableStateOf<String?>(null) }
     var inspectedAgent by remember { mutableStateOf<AgentEntity?>(null) }
 
@@ -120,6 +131,8 @@ fun TeamsScreen(
     var editingPrompt by remember { mutableStateOf<PromptInstructionEntity?>(null) }
     var showAddToolDialog by remember { mutableStateOf(false) }
     var inspectedTool by remember { mutableStateOf<ExternalToolEntity?>(null) }
+    var configuringMcpTemplate by remember { mutableStateOf<McpServerTemplate?>(null) }
+    var showCustomMcpDialog by remember { mutableStateOf(false) }
 
     val activeTeam = teams.firstOrNull { it.id == selectedTeamId } ?: teams.firstOrNull()
 
@@ -137,15 +150,16 @@ fun TeamsScreen(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "${teams.size} SQUADS · ${externalTools.count { it.enabled }} TOOLS · ${skills.count { it.enabled && it.sharedWithAllAgents }} SKILLS",
+                        text = "${teams.size} SQUADS · ${externalTools.count { it.category.contains("MCP", ignoreCase = true) && it.enabled }} MCP · ${externalTools.count { it.enabled }} TOOLS",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
                         text = when (activeSectionIndex) {
-                            1 -> "CLI Tools"
-                            2 -> "Shared Skills"
-                            3 -> "Prompt Rules"
+                            1 -> "MCP Setup"
+                            2 -> "CLI Tools"
+                            3 -> "Shared Skills"
+                            4 -> "Prompt Rules"
                             else -> "AI Teams"
                         },
                         style = MaterialTheme.typography.headlineMedium,
@@ -155,16 +169,18 @@ fun TeamsScreen(
                 TactileGlassCircleButton(
                     icon = Icons.Outlined.Add,
                     contentDescription = when (activeSectionIndex) {
-                        1 -> "Add external CLI tool"
-                        2 -> "Add custom skill"
-                        3 -> "Add prompt instruction"
+                        1 -> "Add custom MCP server"
+                        2 -> "Add external CLI tool"
+                        3 -> "Add custom skill"
+                        4 -> "Add prompt instruction"
                         else -> "Create team"
                     },
                     onClick = {
                         when (activeSectionIndex) {
-                            1 -> showAddToolDialog = true
-                            2 -> showCreateSkillDialog = true
-                            3 -> {
+                            1 -> showCustomMcpDialog = true
+                            2 -> showAddToolDialog = true
+                            3 -> showCreateSkillDialog = true
+                            4 -> {
                                 editingPrompt = null
                                 showPromptDialog = true
                             }
@@ -177,10 +193,10 @@ fun TeamsScreen(
             }
         }
 
-        // Top Segmented Capsule Switcher: Squads | Tools | Skills | Prompts
+        // Top Segmented Capsule Switcher: Squads | MCP | Tools | Skills | Prompts
         item {
             SegmentedCapsuleBar(
-                labels = listOf("Squads", "Tools", "Skills", "Prompts"),
+                labels = listOf("Squads", "MCP", "Tools", "Skills", "Prompts"),
                 selectedIndex = activeSectionIndex,
                 onSelect = { activeSectionIndex = it },
                 tagPrefix = "teams_hub_tab"
@@ -188,6 +204,24 @@ fun TeamsScreen(
         }
 
         if (activeSectionIndex == 1) {
+            mcpSetupLazyItems(
+                workspaceName = activeWorkspaceName,
+                workspaceRootPath = activeWorkspacePath,
+                externalTools = externalTools,
+                onSelectTemplate = { tpl ->
+                    if (tpl.envKeyName == null) {
+                        onInstallMcpTemplate(tpl, "")
+                    } else {
+                        configuringMcpTemplate = tpl
+                    }
+                },
+                onConfigureTemplate = { tpl -> configuringMcpTemplate = tpl },
+                onOpenCustomMcpDialog = { showCustomMcpDialog = true },
+                onToggleToolEnabled = onToggleExternalToolEnabled,
+                onDeleteTool = onDeleteExternalTool,
+                onUseMcpInChat = onUseMcpInChat
+            )
+        } else if (activeSectionIndex == 2) {
             externalToolsListItems(
                 externalTools = externalTools,
                 onOpenAddToolDialog = { showAddToolDialog = true },
@@ -197,7 +231,7 @@ fun TeamsScreen(
                 onToggleShared = onToggleExternalToolShared,
                 onDeleteTool = onDeleteExternalTool
             )
-        } else if (activeSectionIndex == 2) {
+        } else if (activeSectionIndex == 3) {
             sharedSkillsListItems(
                 skills = skills,
                 onOpenDownloadDialog = { showDownloadSkillDialog = true },
@@ -207,7 +241,7 @@ fun TeamsScreen(
                 onToggleShared = onToggleSkillShared,
                 onDeleteSkill = onDeleteSkill
             )
-        } else if (activeSectionIndex == 3) {
+        } else if (activeSectionIndex == 4) {
             promptInstructionsListItems(
                 instructions = promptInstructions,
                 onOpenCreatePromptDialog = {
@@ -233,6 +267,32 @@ fun TeamsScreen(
                 )
             }
         } else if (activeTeam != null) {
+            // Plain-language explanation of what a Squad is for
+            item {
+                BentoTile(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(NexaSpacing.sm),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Info,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(NexaIconSize.md)
+                        )
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("Apa fungsi Squad?", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                text = "Squad adalah tim AI yang bekerja bareng di proyekmu: Coordinator merencanakan tugas, Developer mengedit kode/CLI, Reviewer mengaudit, dan Tester memverifikasi. Semua agent di Squad otomatis berbagi Tools, Skills, dan Prompt Rules.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+
             // Horizontal Team Selector Pills (eliminates wall-of-cards scrolling!)
             item {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(NexaSpacing.xs)) {
@@ -265,7 +325,7 @@ fun TeamsScreen(
                 }
             }
 
-            // Focused Team Overview + Tactile Mode Switcher
+            // Focused Team Overview + Tactile Mode Switcher + Direct Chat & Delete Controls
             val members = allAgents.filter { it.teamId == activeTeam.id }
             val currentMode = runCatching { OrchestrationMode.valueOf(activeTeam.orchestrationMode) }
                 .getOrDefault(OrchestrationMode.HYBRID)
@@ -291,13 +351,24 @@ fun TeamsScreen(
                             )
                         }
                         Spacer(Modifier.width(NexaSpacing.xs))
-                        TactileGlassCircleButton(
-                            icon = Icons.Outlined.PersonAdd,
-                            contentDescription = "Add agent to ${activeTeam.name}",
-                            onClick = { addAgentTargetTeamId = activeTeam.id },
-                            size = 48.dp,
-                            modifier = Modifier.testTag("add_agent_to_${activeTeam.id}")
-                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            TactileGlassCircleButton(
+                                icon = Icons.Outlined.PersonAdd,
+                                contentDescription = "Add agent to ${activeTeam.name}",
+                                onClick = { addAgentTargetTeamId = activeTeam.id },
+                                size = 44.dp,
+                                modifier = Modifier.testTag("add_agent_to_${activeTeam.id}")
+                            )
+                            TactileGlassCircleButton(
+                                icon = Icons.Outlined.DeleteOutline,
+                                contentDescription = "Delete squad ${activeTeam.name}",
+                                onClick = { teamPendingDelete = activeTeam },
+                                size = 44.dp,
+                                tint = nexaColors.danger,
+                                accentColor = nexaColors.danger,
+                                modifier = Modifier.testTag("delete_team_${activeTeam.id}")
+                            )
+                        }
                     }
 
                     Spacer(Modifier.height(NexaSpacing.md))
@@ -308,6 +379,25 @@ fun TeamsScreen(
                         onSelect = { idx -> onUpdateTeamMode(activeTeam, OrchestrationMode.entries[idx]) },
                         tagPrefix = "team_mode"
                     )
+
+                    Spacer(Modifier.height(NexaSpacing.sm))
+
+                    Button(
+                        onClick = { onChatWithTeam(activeTeam.id) },
+                        shape = RoundedCornerShape(NexaRadius.pill),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = NexaTouchTarget.minSize)
+                            .testTag("chat_with_team_${activeTeam.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Outlined.Chat,
+                            contentDescription = null,
+                            modifier = Modifier.size(NexaIconSize.xs)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Chat dengan Squad Ini")
+                    }
                 }
             }
 
@@ -447,6 +537,36 @@ fun TeamsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showCreateTeamDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    teamPendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { teamPendingDelete = null },
+            title = { Text("Delete Squad Permanently?") },
+            text = {
+                Text("Squad '${target.name}' and all its assigned agent instances will be removed permanently.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteTeam(target)
+                        teamPendingDelete = null
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = nexaColors.danger,
+                        contentColor = nexaColors.onDanger
+                    ),
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = NexaTouchTarget.minSize)
+                        .testTag("confirm_delete_team_button")
+                ) {
+                    Text("Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { teamPendingDelete = null }) { Text("Cancel") }
             }
         )
     }
@@ -625,6 +745,28 @@ fun TeamsScreen(
             onProbeTool = onProbeExternalTool,
             onDownloadLinkedSkill = onDownloadSkillFromUrl,
             onDismiss = { inspectedTool = null }
+        )
+    }
+
+    configuringMcpTemplate?.let { tpl ->
+        ConfigureMcpTemplateDialog(
+            template = tpl,
+            workspaceName = activeWorkspaceName,
+            onDismiss = { configuringMcpTemplate = null },
+            onConfirm = { token ->
+                onInstallMcpTemplate(tpl, token)
+                configuringMcpTemplate = null
+            }
+        )
+    }
+
+    if (showCustomMcpDialog) {
+        AddCustomMcpDialog(
+            onDismiss = { showCustomMcpDialog = false },
+            onConfirm = { name, binary, args, envVar, desc ->
+                onAddCustomMcpServer(name, binary, args, envVar, desc)
+                showCustomMcpDialog = false
+            }
         )
     }
 }

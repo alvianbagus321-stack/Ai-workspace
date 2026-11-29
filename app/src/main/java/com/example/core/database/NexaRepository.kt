@@ -35,7 +35,10 @@ class NexaRepository(
     val externalTools: Flow<List<ExternalToolEntity>> = skillAndPromptDao.observeAllExternalTools()
 
     fun observeTasksForWorkspace(workspaceId: String) = orchestrationDao.observeTasksForWorkspace(workspaceId)
+    fun observeSessionsForWorkspace(workspaceId: String) = orchestrationDao.observeSessionsForWorkspace(workspaceId)
     fun observeMessagesForWorkspace(workspaceId: String) = orchestrationDao.observeMessagesForWorkspace(workspaceId)
+    fun observeMessagesForSession(workspaceId: String, sessionId: String) =
+        orchestrationDao.observeMessagesForSession(workspaceId, sessionId)
     fun observeWorkspaceEvents(workspaceId: String) = orchestrationDao.observeWorkspaceEvents(workspaceId)
     fun observeWorkspaceArtifacts(workspaceId: String) = orchestrationDao.observeWorkspaceArtifacts(workspaceId)
     fun observeAgentsByTeam(teamId: String) = teamAndAgentDao.observeAgentsByTeam(teamId)
@@ -251,6 +254,17 @@ class NexaRepository(
                 )
             )
         }
+        if (orchestrationDao.getSessionsForWorkspace("ws_default_starter").isEmpty()) {
+            orchestrationDao.upsertChatSession(
+                ChatSessionEntity(
+                    id = "session_default",
+                    workspaceId = "ws_default_starter",
+                    title = "Sesi Utama",
+                    selectedAgentId = null,
+                    selectedAgentName = "Auto (Squad Coordinator)"
+                )
+            )
+        }
 
         // Seed starter built-in shared agent skills if none exist
         if (skillAndPromptDao.getAllSkills().isEmpty()) {
@@ -425,6 +439,15 @@ class NexaRepository(
             isGitRepo = File(dir, ".git").exists()
         )
         workspaceDao.upsert(entity)
+        orchestrationDao.upsertChatSession(
+            ChatSessionEntity(
+                id = "ses_${id}_main",
+                workspaceId = id,
+                title = "Sesi Utama",
+                selectedAgentId = null,
+                selectedAgentName = "Auto (Squad Coordinator)"
+            )
+        )
         return entity
     }
 
@@ -447,11 +470,73 @@ class NexaRepository(
 
     suspend fun upsertTeam(team: AgentTeamEntity) = teamAndAgentDao.upsertTeam(team)
 
-    suspend fun deleteTeam(id: String) = teamAndAgentDao.deleteTeam(id)
+    suspend fun deleteTeam(id: String) {
+        teamAndAgentDao.deleteAgentsByTeam(id)
+        teamAndAgentDao.deleteTeam(id)
+    }
+
+    suspend fun deleteWorkspacePermanently(workspaceId: String) {
+        orchestrationDao.deleteMessagesForWorkspace(workspaceId)
+        orchestrationDao.deleteChatSessionsForWorkspace(workspaceId)
+        orchestrationDao.deleteTasksForWorkspace(workspaceId)
+        workspaceDao.deleteById(workspaceId)
+    }
+
+    suspend fun deleteTask(taskId: String) = orchestrationDao.deleteTaskById(taskId)
+
+    suspend fun clearWorkspaceMessages(workspaceId: String) = orchestrationDao.deleteMessagesForWorkspace(workspaceId)
+
+    suspend fun clearSessionMessages(workspaceId: String, sessionId: String) =
+        orchestrationDao.deleteMessagesForSession(workspaceId, sessionId)
+
+    suspend fun createChatSession(
+        workspaceId: String,
+        title: String,
+        selectedAgentId: String? = null,
+        selectedAgentName: String = "Auto (Squad Coordinator)"
+    ): ChatSessionEntity {
+        val existingCount = orchestrationDao.getSessionsForWorkspace(workspaceId).size
+        val cleanTitle = title.trim().ifBlank { "Sesi Chat #${existingCount + 1}" }
+        val session = ChatSessionEntity(
+            id = "ses_${UUID.randomUUID().toString().take(8)}",
+            workspaceId = workspaceId,
+            title = cleanTitle,
+            selectedAgentId = selectedAgentId,
+            selectedAgentName = selectedAgentName
+        )
+        orchestrationDao.upsertChatSession(session)
+        return session
+    }
+
+    suspend fun ensureDefaultSessionForWorkspace(workspaceId: String): ChatSessionEntity {
+        val existing = orchestrationDao.getSessionsForWorkspace(workspaceId)
+        if (existing.isNotEmpty()) return existing.first()
+        val created = ChatSessionEntity(
+            id = if (workspaceId == "ws_default_starter") "session_default" else "ses_${workspaceId}_main",
+            workspaceId = workspaceId,
+            title = "Sesi Utama",
+            selectedAgentId = null,
+            selectedAgentName = "Auto (Squad Coordinator)"
+        )
+        orchestrationDao.upsertChatSession(created)
+        return created
+    }
+
+    suspend fun updateChatSession(session: ChatSessionEntity) {
+        orchestrationDao.upsertChatSession(session.copy(updatedAt = System.currentTimeMillis()))
+    }
+
+    suspend fun deleteChatSession(workspaceId: String, sessionId: String) {
+        orchestrationDao.deleteMessagesForSession(workspaceId, sessionId)
+        orchestrationDao.deleteChatSession(sessionId)
+        ensureDefaultSessionForWorkspace(workspaceId)
+    }
 
     suspend fun getTeamById(id: String) = teamAndAgentDao.getTeamById(id)
 
     suspend fun getAgentsByTeam(teamId: String) = teamAndAgentDao.getAgentsByTeam(teamId)
+
+    suspend fun getAgentById(id: String) = teamAndAgentDao.getAgentById(id)
 
     suspend fun upsertAgent(agent: AgentEntity) = teamAndAgentDao.upsertAgent(agent)
 

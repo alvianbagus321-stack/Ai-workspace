@@ -101,4 +101,25 @@ class TermuxEnvironmentDetector(private val context: Context) {
         launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return runCatching { context.startActivity(launchIntent) }
     }
+
+    /**
+     * Triggers ~/.nexa-bridge/start.sh inside Termux via official RUN_COMMAND intent
+     * once the user has granted com.termux.permission.RUN_COMMAND and completed 1-Paste Setup.
+     */
+    fun startSavedBridgeViaRunCommand(): Result<Unit> = runCatching {
+        val hasPerm = ContextCompat.checkSelfPermission(
+            context,
+            PERMISSION_RUN_COMMAND
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasPerm) {
+            throw SecurityException("Grant Termux RUN_COMMAND permission first.")
+        }
+        val intent = buildRunCommandIntent(
+            executablePath = "/data/data/com.termux/files/usr/bin/bash",
+            arguments = arrayOf("/data/data/com.termux/files/home/.nexa-bridge/start.sh"),
+            workingDirectory = "/data/data/com.termux/files/home",
+            background = false
+        )
+        ContextCompat.startForegroundService(context, intent)
+    }
 }

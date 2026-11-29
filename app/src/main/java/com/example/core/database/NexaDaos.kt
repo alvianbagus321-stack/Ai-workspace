@@ -98,6 +98,9 @@ interface TeamAndAgentDao {
 
     @Query("DELETE FROM agents WHERE id = :id")
     suspend fun deleteAgent(id: String)
+
+    @Query("DELETE FROM agents WHERE teamId = :teamId")
+    suspend fun deleteAgentsByTeam(teamId: String)
 }
 
 @Dao
@@ -123,11 +126,44 @@ interface OrchestrationDao {
     @Query("UPDATE tasks SET status = 'CANCELLED', updatedAt = :now WHERE status IN ('RUNNING', 'ASSIGNED', 'WAITING')")
     suspend fun cancelAllActiveTasks(now: Long = System.currentTimeMillis())
 
+    @Query("DELETE FROM tasks WHERE id = :taskId")
+    suspend fun deleteTaskById(taskId: String)
+
+    @Query("DELETE FROM tasks WHERE workspaceId = :workspaceId")
+    suspend fun deleteTasksForWorkspace(workspaceId: String)
+
+    @Query("SELECT * FROM chat_sessions WHERE workspaceId = :workspaceId ORDER BY updatedAt DESC")
+    fun observeSessionsForWorkspace(workspaceId: String): Flow<List<ChatSessionEntity>>
+
+    @Query("SELECT * FROM chat_sessions WHERE workspaceId = :workspaceId ORDER BY updatedAt DESC")
+    suspend fun getSessionsForWorkspace(workspaceId: String): List<ChatSessionEntity>
+
+    @Query("SELECT * FROM chat_sessions WHERE id = :sessionId LIMIT 1")
+    suspend fun getSessionById(sessionId: String): ChatSessionEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertChatSession(session: ChatSessionEntity)
+
+    @Query("DELETE FROM chat_sessions WHERE id = :sessionId")
+    suspend fun deleteChatSession(sessionId: String)
+
+    @Query("DELETE FROM chat_sessions WHERE workspaceId = :workspaceId")
+    suspend fun deleteChatSessionsForWorkspace(workspaceId: String)
+
     @Query("SELECT * FROM agent_messages WHERE workspaceId = :workspaceId ORDER BY timestamp ASC")
     fun observeMessagesForWorkspace(workspaceId: String): Flow<List<AgentMessageEntity>>
 
+    @Query("SELECT * FROM agent_messages WHERE workspaceId = :workspaceId AND sessionId = :sessionId ORDER BY timestamp ASC")
+    fun observeMessagesForSession(workspaceId: String, sessionId: String): Flow<List<AgentMessageEntity>>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertMessage(message: AgentMessageEntity)
+
+    @Query("DELETE FROM agent_messages WHERE workspaceId = :workspaceId AND sessionId = :sessionId")
+    suspend fun deleteMessagesForSession(workspaceId: String, sessionId: String)
+
+    @Query("DELETE FROM agent_messages WHERE workspaceId = :workspaceId")
+    suspend fun deleteMessagesForWorkspace(workspaceId: String)
 
     @Query("SELECT * FROM approval_requests ORDER BY createdAt DESC")
     fun observeAllApprovals(): Flow<List<ApprovalRequestEntity>>

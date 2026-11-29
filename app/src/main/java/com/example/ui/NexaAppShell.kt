@@ -66,6 +66,7 @@ import com.example.ui.components.ObsidianAtmosphereBackground
 import com.example.ui.screens.ActivityScreen
 import com.example.ui.screens.HomeDashboardScreen
 import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.SetupOnboardingScreen
 import com.example.ui.screens.TeamsScreen
 import com.example.ui.screens.WorkspaceDetailScreen
 import com.example.ui.screens.WorkspacesScreen
@@ -104,6 +105,12 @@ fun NexaAppRoot(viewModel: NexaViewModel) {
     val promptInstructions by viewModel.promptInstructions.collectAsStateWithLifecycle()
     val externalTools by viewModel.externalTools.collectAsStateWithLifecycle()
     val runState by viewModel.orchestrationRunState.collectAsStateWithLifecycle()
+    val steeringRecords by viewModel.steeringRecords.collectAsStateWithLifecycle()
+    val planVersions by viewModel.planVersions.collectAsStateWithLifecycle()
+    val activeConstraintsByWorkspace by viewModel.activeConstraintsByWorkspace.collectAsStateWithLifecycle()
+    val agentHandoffs by viewModel.agentHandoffs.collectAsStateWithLifecycle()
+    val workspaceCheckpoints by viewModel.workspaceCheckpoints.collectAsStateWithLifecycle()
+    val pendingRollbackConfirmation by viewModel.pendingRollbackConfirmation.collectAsStateWithLifecycle()
     val termuxStatus by viewModel.termuxStatus.collectAsStateWithLifecycle()
     val bridgeHealth by viewModel.bridgeHealth.collectAsStateWithLifecycle()
     val elevatedStatus by viewModel.elevatedStatus.collectAsStateWithLifecycle()
@@ -117,10 +124,14 @@ fun NexaAppRoot(viewModel: NexaViewModel) {
     val bridgeTokenPreview by viewModel.bridgeTokenPreview.collectAsStateWithLifecycle()
     val stopAllReport by viewModel.lastStopAllReport.collectAsStateWithLifecycle()
     val toastBanner by viewModel.toastBanner.collectAsStateWithLifecycle()
+    val pendingAttachments by viewModel.pendingAttachments.collectAsStateWithLifecycle()
+    val recentAttachments by viewModel.recentAttachments.collectAsStateWithLifecycle()
+    val attachmentError by viewModel.attachmentError.collectAsStateWithLifecycle()
 
     var currentDestination by remember { mutableStateOf(NexaDestination.HOME) }
     var openWorkspaceId by remember { mutableStateOf<String?>(null) }
     var showStopAllConfirm by remember { mutableStateOf(false) }
+    var showSetupWizardManually by remember { mutableStateOf(false) }
 
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(toastBanner) {
@@ -149,6 +160,55 @@ fun NexaAppRoot(viewModel: NexaViewModel) {
                     badgeCount = if (dest == NexaDestination.ACTIVITY) pendingApprovals.size else 0
                 )
             }
+        }
+
+        val showOnboarding = settings.isHydrated && (!settings.onboardingCompleted || showSetupWizardManually)
+
+        if (!settings.isHydrated) {
+            Box(modifier = Modifier.fillMaxSize()) {
+                ObsidianAtmosphereBackground()
+            }
+            return@NexaAgentHubTheme
+        }
+
+        if (showOnboarding) {
+            Box(modifier = Modifier.fillMaxSize()) {
+                SetupOnboardingScreen(
+                    settings = settings,
+                    termuxStatus = termuxStatus,
+                    bridgeHealth = bridgeHealth,
+                    permissionSnapshot = permissionSnapshot,
+                    accessibilityState = accessibilityState,
+                    onStorageTreeGranted = viewModel::onStorageTreeGranted,
+                    onRefreshPermissions = viewModel::refreshPermissionSnapshot,
+                    onToggleAccessibilityPaused = viewModel::toggleAccessibilityPaused,
+                    onOpenAccessibilitySettings = viewModel::openAccessibilitySettings,
+                    onOpenBatterySettings = viewModel::openBatteryOptimizationSettings,
+                    onOpenAppSettings = viewModel::openAppDetailsSettings,
+                    onRefreshBridge = viewModel::refreshTermuxAndBridge,
+                    onLaunchTermux = viewModel::launchTermux,
+                    onStartSavedBridgeViaRunCommand = viewModel::startSavedBridgeViaRunCommand,
+                    onGetBridgeOnePasteInstaller = viewModel::getBridgeOnePasteInstaller,
+                    onSetLinuxEnvironmentMode = viewModel::setLinuxEnvironmentMode,
+                    onGetLinuxDistroSetupGuide = viewModel::getLinuxDistroSetupGuide,
+                    onGetAntigravityGuide = viewModel::getAntigravitySetupGuide,
+                    onGetOpenCodeGuide = viewModel::getOpenCodeSetupGuide,
+                    onSetDeviceAccessMode = viewModel::setDeviceAccessMode,
+                    onSetAgentPermissionPreset = viewModel::setAgentPermissionPreset,
+                    onCompleteSetup = {
+                        showSetupWizardManually = false
+                        viewModel.setOnboardingCompleted(true)
+                    }
+                )
+                SnackbarHost(
+                    hostState = snackbarHostState,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 84.dp)
+                        .navigationBarsPadding()
+                )
+            }
+            return@NexaAgentHubTheme
         }
 
         BoxWithConstraints(
@@ -224,21 +284,125 @@ fun NexaAppRoot(viewModel: NexaViewModel) {
 
                         Box(modifier = Modifier.weight(1f)) {
                             if (activeWorkspace != null) {
-                                val wsMessages by viewModel.observeWorkspaceMessages(activeWorkspace.id)
+                                LaunchedEffect(activeWorkspace.id) {
+                                    viewModel.ensureDefaultSession(activeWorkspace.id)
+                                    viewModel.refreshWorkspaceFiles(activeWorkspace.rootPath)
+                                }
+                                val wsSessions by viewModel.observeWorkspaceSessions(activeWorkspace.id)
+                                    .collectAsStateWithLifecycle(initialValue = emptyList())
+                                var selectedSessionId by remember(activeWorkspace.id) {
+                                    mutableStateOf<String?>(null)
+                                }
+                                val activeSession = wsSessions.firstOrNull { it.id == selectedSessionId }
+                                    ?: wsSessions.firstOrNull()
+                                val activeSessionId = activeSession?.id ?: "session_default"
+
+                                val wsMessages by viewModel.observeSessionMessages(activeWorkspace.id, activeSessionId)
                                     .collectAsStateWithLifecycle(initialValue = emptyList())
                                 val wsTasks by viewModel.observeWorkspaceTasks(activeWorkspace.id)
                                     .collectAsStateWithLifecycle(initialValue = emptyList())
 
                                 WorkspaceDetailScreen(
                                     workspace = activeWorkspace,
+                                    allWorkspaces = workspaces,
+                                    sessions = wsSessions,
+                                    activeSession = activeSession,
+                                    availableAgents = allAgents,
+                                    externalTools = externalTools,
                                     messages = wsMessages,
                                     tasks = wsTasks,
                                     files = workspaceFiles,
                                     editorState = fileEditorState,
                                     consoleHistory = consoleHistory,
                                     runState = runState,
+                                    steeringRecords = steeringRecords,
+                                    planVersions = planVersions,
+                                    activeConstraints = activeConstraintsByWorkspace[activeWorkspace.id].orEmpty(),
+                                    agentHandoffs = agentHandoffs,
+                                    latestCheckpoint = workspaceCheckpoints.lastOrNull { it.workspaceId == activeWorkspace.id },
+                                    pendingRollbackConfirmation = pendingRollbackConfirmation?.takeIf { it.workspaceId == activeWorkspace.id },
+                                    pendingAttachments = pendingAttachments,
+                                    recentAttachments = recentAttachments,
+                                    attachmentError = attachmentError,
+                                    onAddUriAttachments = viewModel::addUriAttachments,
+                                    onAddFolderUriAttachment = viewModel::addFolderUriAttachment,
+                                    onAddWorkspaceFileAttachment = { node ->
+                                        viewModel.addWorkspaceFileAttachment(activeWorkspace.rootPath, node)
+                                    },
+                                    onAddRecentAttachment = viewModel::addRecentAttachment,
+                                    onRemovePendingAttachment = viewModel::removePendingAttachment,
+                                    onClearAttachmentError = viewModel::clearAttachmentError,
+                                    permissionPreset = settings.agentPermissionPreset,
+                                    onSelectPermissionPreset = viewModel::setAgentPermissionPreset,
+                                    onSelectWorkspace = { newWsId -> openWorkspaceId = newWsId },
+                                    onSelectSession = { sessId -> selectedSessionId = sessId },
+                                    onCreateSession = { title, selectedAgent ->
+                                        viewModel.createChatSession(activeWorkspace.id, title, selectedAgent) { createdId ->
+                                            selectedSessionId = createdId
+                                        }
+                                    },
+                                    onDeleteSession = { sessId ->
+                                        viewModel.deleteChatSession(activeWorkspace.id, sessId)
+                                        if (selectedSessionId == sessId) {
+                                            selectedSessionId = null
+                                        }
+                                    },
+                                    onSelectSessionAgent = { selectedAgent ->
+                                        if (activeSession != null) {
+                                            viewModel.selectAgentForSession(activeSession, selectedAgent)
+                                        }
+                                    },
+                                    onInstallMcpTemplate = { tpl, apiToken ->
+                                        viewModel.installMcpTemplate(activeWorkspace, tpl, apiToken)
+                                    },
+                                    onAddCustomMcp = { name, binary, args, envVar, desc ->
+                                        viewModel.addCustomMcpServer(activeWorkspace, name, binary, args, envVar, desc)
+                                    },
+                                    onToggleMcpEnabled = { id, enabled ->
+                                        viewModel.toggleExternalToolEnabled(id, enabled)
+                                    },
+                                    onDeleteMcpTool = { tool ->
+                                        viewModel.deleteExternalTool(tool)
+                                    },
+                                    onClearChat = {
+                                        viewModel.clearSessionChat(activeWorkspace.id, activeSessionId)
+                                    },
+                                    onDeleteTask = viewModel::deleteTask,
                                     onBack = { openWorkspaceId = null },
-                                    onSubmitGoal = { goal -> viewModel.submitGoalToCoordinator(activeWorkspace, goal) },
+                                    onSubmitGoal = { goal ->
+                                        viewModel.submitGoalToCoordinator(
+                                            workspace = activeWorkspace,
+                                            goalText = goal,
+                                            sessionId = activeSessionId,
+                                            targetAgentId = activeSession?.selectedAgentId
+                                        )
+                                    },
+                                    onSubmitSteering = { instruction, explicitType, priority, targetAgent ->
+                                        viewModel.submitSteeringInstruction(
+                                            workspace = activeWorkspace,
+                                            instruction = instruction,
+                                            explicitType = explicitType,
+                                            priority = priority,
+                                            targetAgentId = targetAgent?.id ?: activeSession?.selectedAgentId,
+                                            targetAgentName = targetAgent?.name,
+                                            sessionId = activeSessionId
+                                        )
+                                    },
+                                    onPauseRun = {
+                                        viewModel.pauseActiveRun(activeWorkspace.id, activeSessionId)
+                                    },
+                                    onResumeRun = {
+                                        viewModel.resumeActiveRun(activeWorkspace.id, activeSessionId)
+                                    },
+                                    onCancelCurrentOperation = {
+                                        viewModel.cancelCurrentOperation(activeWorkspace.id, activeSessionId)
+                                    },
+                                    onConfirmRollback = {
+                                        viewModel.confirmPendingRollback(activeWorkspace, activeSessionId)
+                                    },
+                                    onDismissRollback = {
+                                        viewModel.dismissPendingRollback(activeWorkspace.id, activeSessionId)
+                                    },
                                     onRunSafeCalculatorExample = { viewModel.testSafeCalculatorFlow(activeWorkspace) },
                                     onStopAll = { showStopAllConfirm = true },
                                     onRefreshFiles = { viewModel.refreshWorkspaceFiles(activeWorkspace.rootPath) },
@@ -257,6 +421,7 @@ fun NexaAppRoot(viewModel: NexaViewModel) {
                                     top = NexaSpacing.sm,
                                     bottom = bottomDockPadding
                                 )
+                                val defaultWorkspace = workspaces.firstOrNull()
                                 AnimatedContent(
                                     targetState = currentDestination,
                                     transitionSpec = {
@@ -276,8 +441,28 @@ fun NexaAppRoot(viewModel: NexaViewModel) {
                                             bridgeHealth = bridgeHealth,
                                             runState = runState,
                                             accessMode = settings.deviceAccessMode,
+                                            permissionPreset = settings.agentPermissionPreset,
                                             maxConcurrency = settings.maxConcurrentAgents,
                                             onSetMaxConcurrency = viewModel::setMaxConcurrentAgents,
+                                            onSelectPermissionPreset = viewModel::setAgentPermissionPreset,
+                                            onOpenAgentChat = {
+                                                viewModel.openOrCreateChatWorkspace { wsId ->
+                                                    openWorkspaceId = wsId
+                                                }
+                                            },
+                                            onQuickDispatchToWorkspace = { ws, prompt, agentId ->
+                                                openWorkspaceId = ws.id
+                                                viewModel.submitGoalToCoordinator(
+                                                    workspace = ws,
+                                                    goalText = prompt,
+                                                    sessionId = "session_default",
+                                                    targetAgentId = agentId
+                                                )
+                                            },
+                                            onOpenWorkspaceMcpSetup = { wsId ->
+                                                openWorkspaceId = wsId
+                                            },
+                                            onOpenUsageGuide = { showSetupWizardManually = true },
                                             onRefreshBridge = viewModel::refreshTermuxAndBridge,
                                             onOpenWorkspace = { id -> openWorkspaceId = id },
                                             onNavigateToTeams = { currentDestination = NexaDestination.TEAMS },
@@ -294,6 +479,10 @@ fun NexaAppRoot(viewModel: NexaViewModel) {
                                             onCreateWorkspace = viewModel::createWorkspace,
                                             onImportSafFolder = viewModel::importSafFolderIntoWorkspace,
                                             onArchiveWorkspace = viewModel::archiveWorkspace,
+                                            onDeleteWorkspace = { ws ->
+                                                if (openWorkspaceId == ws.id) openWorkspaceId = null
+                                                viewModel.deleteWorkspace(ws)
+                                            },
                                             contentPadding = screenPadding
                                         )
 
@@ -305,6 +494,12 @@ fun NexaAppRoot(viewModel: NexaViewModel) {
                                             promptInstructions = promptInstructions,
                                             externalTools = externalTools,
                                             onCreateTeam = viewModel::createTeam,
+                                            onDeleteTeam = viewModel::deleteTeam,
+                                            onChatWithTeam = { teamId ->
+                                                viewModel.openOrCreateChatWorkspace(teamId = teamId) { wsId ->
+                                                    openWorkspaceId = wsId
+                                                }
+                                            },
                                             onAddAgent = viewModel::addAgentToTeam,
                                             onRemoveAgent = viewModel::removeAgent,
                                             onUpdateTeamMode = viewModel::updateTeamMode,
@@ -323,6 +518,28 @@ fun NexaAppRoot(viewModel: NexaViewModel) {
                                             onDeleteExternalTool = viewModel::deleteExternalTool,
                                             onProbeExternalTool = viewModel::probeExternalTool,
                                             onProbeAllExternalTools = viewModel::probeAllExternalTools,
+                                            activeWorkspaceName = defaultWorkspace?.name ?: "Starter Project",
+                                            activeWorkspacePath = defaultWorkspace?.rootPath ?: "/files/workspaces/starter",
+                                            onInstallMcpTemplate = { tpl, apiToken ->
+                                                viewModel.installMcpTemplate(defaultWorkspace, tpl, apiToken)
+                                            },
+                                            onAddCustomMcpServer = { name, binary, args, envVar, desc ->
+                                                viewModel.addCustomMcpServer(defaultWorkspace, name, binary, args, envVar, desc)
+                                            },
+                                            onUseMcpInChat = { prompt ->
+                                                viewModel.openOrCreateChatWorkspace { wsId ->
+                                                    openWorkspaceId = wsId
+                                                    val targetWs = workspaces.firstOrNull { it.id == wsId }
+                                                    if (targetWs != null) {
+                                                        viewModel.submitGoalToCoordinator(
+                                                            workspace = targetWs,
+                                                            goalText = prompt,
+                                                            sessionId = "session_default",
+                                                            targetAgentId = null
+                                                        )
+                                                    }
+                                                }
+                                            },
                                             contentPadding = screenPadding
                                         )
 
@@ -355,6 +572,7 @@ fun NexaAppRoot(viewModel: NexaViewModel) {
                                             onSetLiquidGlass = viewModel::setLiquidGlassEnabled,
                                             onSetReducedMotion = viewModel::setReducedMotion,
                                             onSetDeviceAccessMode = viewModel::setDeviceAccessMode,
+                                            onSetAgentPermissionPreset = viewModel::setAgentPermissionPreset,
                                             onSetElevatedBackendMode = viewModel::setElevatedBackendMode,
                                             onSetLinuxEnvironmentMode = viewModel::setLinuxEnvironmentMode,
                                             onSetMaxConcurrency = viewModel::setMaxConcurrentAgents,
@@ -363,6 +581,7 @@ fun NexaAppRoot(viewModel: NexaViewModel) {
                                             onRefreshBridge = viewModel::refreshTermuxAndBridge,
                                             onRotateBridgeToken = viewModel::rotateBridgeToken,
                                             onLaunchTermux = viewModel::launchTermux,
+                                            onStartSavedBridgeViaRunCommand = viewModel::startSavedBridgeViaRunCommand,
                                             onConnectWirelessAdb = viewModel::connectWirelessAdb,
                                             onPairWirelessAdb = viewModel::pairWirelessAdb,
                                             onLaunchShizuku = viewModel::launchShizukuApp,
@@ -370,7 +589,13 @@ fun NexaAppRoot(viewModel: NexaViewModel) {
                                             onRefreshPermissions = viewModel::refreshPermissionSnapshot,
                                             onOpenBatterySettings = viewModel::openBatteryOptimizationSettings,
                                             onOpenAppSettings = viewModel::openAppDetailsSettings,
+                                            onOpenSetupWizard = { showSetupWizardManually = true },
+                                            onSelectProfile = viewModel::selectProfile,
+                                            onAddProfile = viewModel::addProfile,
+                                            onRemoveProfile = viewModel::removeProfile,
+                                            onGetProfileLoginCommand = viewModel::getProfileLoginCommand,
                                             onGetBridgeSetupCommands = viewModel::getBridgeSetupCommands,
+                                            onGetBridgeOnePasteInstaller = viewModel::getBridgeOnePasteInstaller,
                                             onGetBridgeScriptSource = viewModel::getBridgeScriptSource,
                                             onGetLinuxDistroSetupGuide = viewModel::getLinuxDistroSetupGuide,
                                             onGetElevatedSetupGuide = viewModel::getElevatedSetupGuide,

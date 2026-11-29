@@ -9,6 +9,7 @@ import com.example.core.database.ApprovalRequestEntity
 import com.example.core.database.ExecutionEventEntity
 import com.example.core.database.ExternalToolEntity
 import com.example.core.database.NexaRepository
+import com.example.core.model.AgentPermissionPreset
 import com.example.core.model.ApprovalDecision
 import com.example.core.model.DeviceAccessMode
 import com.example.core.model.LinuxEnvironmentMode
@@ -56,6 +57,9 @@ class DeviceToolBroker(
     private val idempotencyCache = ConcurrentHashMap<String, ToolCallResult>()
     private val pendingRequests = ConcurrentHashMap<String, ToolCallRequest>()
     private val taskIterationCounts = ConcurrentHashMap<String, Int>()
+
+    @Volatile
+    var activePermissionPreset: AgentPermissionPreset = AgentPermissionPreset.ASK_PERMISSION
 
     companion object {
         const val MAX_TOOL_STEPS_PER_TASK = 25
@@ -121,7 +125,7 @@ class DeviceToolBroker(
         }
 
         // 5. Permission Policy Gate
-        when (val decision = permissionPolicy.evaluate(request, definition, activeAccessMode)) {
+        when (val decision = permissionPolicy.evaluate(request, definition, activeAccessMode, activePermissionPreset)) {
             is PolicyDecision.BlockDenied -> {
                 return recordAndReturn(
                     request = request,
@@ -416,7 +420,7 @@ class DeviceToolBroker(
             }
 
             "git.get_status" -> {
-                val exec = termuxBridgeClient.executeCommand(bridgePort, listOf("git", "status", "--short", "--branch"), workspaceRootPath)
+                val exec = termuxBridgeClient.executeCommand(bridgePort, listOf("git", "status", "--short", "--branch"), workspaceRootPath, linuxMode = linuxMode)
                 if (exec.success) {
                     ToolCallResult(
                         toolCallId = request.toolCallId,
@@ -441,6 +445,91 @@ class DeviceToolBroker(
                         errorCode = "GIT_UNAVAILABLE",
                         verificationResult = VerificationResult(false, "Requires running Termux bridge + git binary")
                     )
+                }
+            }
+
+            "git.list_worktrees" -> {
+                val exec = termuxBridgeClient.executeCommand(bridgePort, listOf("git", "worktree", "list", "--porcelain"), workspaceRootPath, linuxMode = linuxMode)
+                if (exec.success) {
+                    ToolCallResult(
+                        toolCallId = request.toolCallId,
+                        toolId = request.toolId,
+                        status = ToolCallStatus.SUCCEEDED,
+                        structuredOutput = mapOf("stdout" to exec.stdout),
+                        humanReadableSummary = exec.stdout.ifBlank { "No worktrees found." },
+                        exitCode = exec.exitCode,
+                        durationMs = exec.durationMs,
+                        verificationResult = VerificationResult(true, "Listed active Git worktrees")
+                    )
+                } else {
+                    failedResult(request, started, "GIT_WORKTREE_LIST_FAILED", exec.stderr.ifBlank { "Git worktree list requires Termux bridge + Git repo." })
+                }
+            }
+
+            "git.create_worktree" -> {
+                val safeBranch = request.arguments["branch"].orEmpty().trim().replace(Regex("[^a-zA-Z0-9._/-]"), "-")
+                if (safeBranch.isBlank() || safeBranch.contains("..")) {
+                    failedResult(request, started, "INVALID_BRANCH", "Invalid Git worktree branch name.")
+                } else {
+                    val worktreeDirName = safeBranch.replace("/", "-")
+                    val targetRel = ".nexa-worktrees/$worktreeDirName"
+                    val pathCheck = WorkspacePathGuard.resolveInsideWorkspace(File(workspaceRootPath), targetRel)
+                    if (pathCheck !is WorkspacePathGuard.PathValidationResult.Allowed) {
+                        failedResult(request, started, "PATH_DENIED", "Worktree path must remain inside workspace.")
+                    } else {
+                        val baseRef = request.arguments["baseRef"]?.trim()?.takeIf { it.isNotBlank() } ?: "HEAD"
+                        val args = listOf("git", "worktree", "add", "-b", safeBranch, pathCheck.canonicalFile.canonicalPath, baseRef)
+                        val exec = termuxBridgeClient.executeCommand(bridgePort, args, workspaceRootPath, linuxMode = linuxMode)
+                        if (exec.success) {
+                            ToolCallResult(
+                                toolCallId = request.toolCallId,
+                                toolId = request.toolId,
+                                status = ToolCallStatus.SUCCEEDED,
+                                structuredOutput = mapOf(
+                                    "branch" to safeBranch,
+                                    "worktreePath" to pathCheck.canonicalFile.canonicalPath,
+                                    "stdout" to exec.stdout
+                                ),
+                                humanReadableSummary = "Created isolated Git worktree '$safeBranch' at $targetRel.",
+                                exitCode = exec.exitCode,
+                                durationMs = exec.durationMs,
+                                verificationResult = VerificationResult(true, "Verified isolated worktree creation")
+                            )
+                        } else {
+                            failedResult(request, started, "GIT_WORKTREE_CREATE_FAILED", exec.stderr.ifBlank { "Could not create Git worktree." })
+                        }
+                    }
+                }
+            }
+
+            "git.remove_worktree" -> {
+                val safeBranch = request.arguments["branch"].orEmpty().trim().replace(Regex("[^a-zA-Z0-9._/-]"), "-")
+                val worktreeDirName = safeBranch.replace("/", "-")
+                val targetRel = ".nexa-worktrees/$worktreeDirName"
+                val pathCheck = WorkspacePathGuard.resolveInsideWorkspace(File(workspaceRootPath), targetRel)
+                if (safeBranch.isBlank() || safeBranch.contains("..") || pathCheck !is WorkspacePathGuard.PathValidationResult.Allowed) {
+                    failedResult(request, started, "INVALID_WORKTREE", "Invalid or out-of-workspace worktree target.")
+                } else {
+                    val exec = termuxBridgeClient.executeCommand(
+                        bridgePort,
+                        listOf("git", "worktree", "remove", pathCheck.canonicalFile.canonicalPath),
+                        workspaceRootPath,
+                        linuxMode = linuxMode
+                    )
+                    if (exec.success) {
+                        ToolCallResult(
+                            toolCallId = request.toolCallId,
+                            toolId = request.toolId,
+                            status = ToolCallStatus.SUCCEEDED,
+                            structuredOutput = mapOf("removed" to targetRel, "stdout" to exec.stdout),
+                            humanReadableSummary = "Removed isolated Git worktree '$targetRel'.",
+                            exitCode = exec.exitCode,
+                            durationMs = exec.durationMs,
+                            verificationResult = VerificationResult(true, "Verified Git worktree removal")
+                        )
+                    } else {
+                        failedResult(request, started, "GIT_WORKTREE_REMOVE_FAILED", exec.stderr.ifBlank { "Could not remove Git worktree." })
+                    }
                 }
             }
 

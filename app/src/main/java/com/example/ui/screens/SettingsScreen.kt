@@ -62,6 +62,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.core.model.AccentTheme
+import com.example.core.model.AgentPermissionPreset
 import com.example.core.model.DeviceAccessMode
 import com.example.core.model.ElevatedBackendMode
 import com.example.core.model.FeasibilityMatrixItem
@@ -76,6 +77,7 @@ import com.example.execution.termux.BridgeHealthResponse
 import com.example.execution.termux.TermuxEnvironmentDetector
 import com.example.execution.termux.TermuxEnvironmentStatus
 import com.example.ui.components.BentoTile
+import com.example.ui.components.DeviceAccessModeGrid
 import com.example.ui.components.FeasibilityBadge
 import com.example.ui.components.PrecisionHairlineDivider
 import com.example.ui.components.PrecisionSectionGroup
@@ -106,6 +108,7 @@ fun SettingsScreen(
     onSetLiquidGlass: (Boolean) -> Unit,
     onSetReducedMotion: (Boolean) -> Unit,
     onSetDeviceAccessMode: (DeviceAccessMode) -> Unit,
+    onSetAgentPermissionPreset: (AgentPermissionPreset) -> Unit,
     onSetElevatedBackendMode: (ElevatedBackendMode) -> Unit,
     onSetLinuxEnvironmentMode: (LinuxEnvironmentMode) -> Unit,
     onSetMaxConcurrency: (Int) -> Unit,
@@ -114,6 +117,7 @@ fun SettingsScreen(
     onRefreshBridge: () -> Unit,
     onRotateBridgeToken: () -> Unit,
     onLaunchTermux: () -> Unit,
+    onStartSavedBridgeViaRunCommand: () -> Unit,
     onConnectWirelessAdb: (host: String, port: Int) -> Unit,
     onPairWirelessAdb: (host: String, pairPort: Int, pairCode: String) -> Unit,
     onLaunchShizuku: () -> Unit,
@@ -121,7 +125,13 @@ fun SettingsScreen(
     onRefreshPermissions: () -> Unit,
     onOpenBatterySettings: () -> Unit,
     onOpenAppSettings: () -> Unit,
+    onOpenSetupWizard: () -> Unit,
+    onSelectProfile: (String) -> Unit,
+    onAddProfile: (String) -> Unit,
+    onRemoveProfile: (String) -> Unit,
+    onGetProfileLoginCommand: (String) -> String,
     onGetBridgeSetupCommands: () -> String,
+    onGetBridgeOnePasteInstaller: () -> String,
     onGetBridgeScriptSource: () -> String,
     onGetLinuxDistroSetupGuide: () -> String,
     onGetElevatedSetupGuide: () -> String,
@@ -158,98 +168,88 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(NexaSpacing.lg)
     ) {
         item {
-            Column {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "DENY-BY-DEFAULT SECURITY",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = "Access & Controls",
+                        style = MaterialTheme.typography.headlineMedium,
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                }
+                OutlinedButton(
+                    onClick = onOpenSetupWizard,
+                    shape = RoundedCornerShape(NexaRadius.pill),
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = NexaTouchTarget.minSize)
+                        .testTag("settings_open_setup_wizard_button")
+                ) {
+                    Text("Setup Wizard", maxLines = 1)
+                }
+            }
+        }
+
+        // 0. Quick Agent Permission Mode (Sandboxed | Ask Permission | Full Access)
+        item {
+            BentoTile(highlighted = true, modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Agent Permission Mode", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            text = "Sandboxed · Ask Permission · Full Access",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    StatusDotLabel(
+                        label = settings.agentPermissionPreset.shortLabel,
+                        color = when (settings.agentPermissionPreset) {
+                            AgentPermissionPreset.SANDBOXED -> nexaColors.success
+                            AgentPermissionPreset.ASK_PERMISSION -> MaterialTheme.colorScheme.primary
+                            AgentPermissionPreset.FULL_ACCESS -> nexaColors.warning
+                        }
+                    )
+                }
+                Spacer(Modifier.height(NexaSpacing.xs))
                 Text(
-                    text = "DENY-BY-DEFAULT SECURITY",
-                    style = MaterialTheme.typography.labelSmall,
+                    text = settings.agentPermissionPreset.summary,
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Text(
-                    text = "Access & Controls",
-                    style = MaterialTheme.typography.headlineMedium,
-                    color = MaterialTheme.colorScheme.onBackground
+                Spacer(Modifier.height(NexaSpacing.sm))
+                SegmentedCapsuleBar(
+                    labels = AgentPermissionPreset.entries.map { it.shortLabel },
+                    selectedIndex = settings.agentPermissionPreset.ordinal,
+                    onSelect = { idx -> onSetAgentPermissionPreset(AgentPermissionPreset.entries[idx]) },
+                    tagPrefix = "settings_permission_preset"
                 )
             }
         }
 
-        // 1. 2x2 Tactile Bento Grid for Device Access Modes (Mode A - D)
+        // 1. 2x2 Tactile Bento Grid for Device Access Modes (Mode A - D) with long-press detail card
         item {
             Column(verticalArrangement = Arrangement.spacedBy(NexaSpacing.xs)) {
                 SectionHeader(
                     title = "Device Access Mode",
-                    subtitle = "Tier 3 destructive actions always require per-action approval"
+                    subtitle = "Tap to select · Long-press any card for full details"
                 )
-                val modes = DeviceAccessMode.entries.chunked(2)
-                Column(verticalArrangement = Arrangement.spacedBy(NexaSpacing.sm)) {
-                    modes.forEach { pair ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(NexaSpacing.sm)
-                        ) {
-                            pair.forEach { mode ->
-                                val selected = settings.deviceAccessMode == mode
-                                val icon = when (mode) {
-                                    DeviceAccessMode.WORKSPACE_ONLY -> Icons.Outlined.FolderOpen
-                                    DeviceAccessMode.DEVICE_OBSERVER -> Icons.Outlined.Visibility
-                                    DeviceAccessMode.ASSISTED_DEVICE_CONTROL -> Icons.Outlined.Shield
-                                    DeviceAccessMode.USER_APPROVED_AUTOMATION -> Icons.Outlined.TouchApp
-                                }
-                                BentoTile(
-                                    highlighted = selected,
-                                    accentBorder = if (selected) MaterialTheme.colorScheme.primary else null,
-                                    onClick = { onSetDeviceAccessMode(mode) },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .testTag("access_mode_${mode.name}")
-                                ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(34.dp)
-                                                .clip(CircleShape)
-                                                .background(
-                                                    if (selected) MaterialTheme.colorScheme.primary
-                                                    else MaterialTheme.colorScheme.surfaceContainerHigh
-                                                ),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(
-                                                imageVector = icon,
-                                                contentDescription = null,
-                                                tint = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.size(NexaIconSize.sm)
-                                            )
-                                        }
-                                        Text(
-                                            text = mode.code,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                    Spacer(Modifier.height(NexaSpacing.sm))
-                                    Text(
-                                        text = mode.label,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Spacer(Modifier.height(2.dp))
-                                    Text(
-                                        text = mode.description,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
+                DeviceAccessModeGrid(
+                    selectedMode = settings.deviceAccessMode,
+                    onSelectMode = onSetDeviceAccessMode,
+                    tagPrefix = "access_mode"
+                )
             }
         }
 
@@ -303,7 +303,7 @@ fun SettingsScreen(
                     )
                     HardwareActionSlot(
                         icon = Icons.Outlined.Code,
-                        label = "Script",
+                        label = "Setup",
                         onClick = { showBridgeScriptDialog = true },
                         tag = "inspect_bridge_script_button"
                     )
@@ -319,18 +319,35 @@ fun SettingsScreen(
                     )
                 }
 
-                if (termuxStatus.isTermuxInstalled) {
-                    Spacer(Modifier.height(NexaSpacing.sm))
-                    OutlinedButton(
-                        onClick = onLaunchTermux,
+                Spacer(Modifier.height(NexaSpacing.sm))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(NexaSpacing.xs)
+                ) {
+                    Button(
+                        onClick = { showBridgeScriptDialog = true },
                         shape = RoundedCornerShape(NexaRadius.pill),
                         modifier = Modifier
-                            .fillMaxWidth()
+                            .weight(1f)
                             .defaultMinSize(minHeight = NexaTouchTarget.minSize)
+                            .testTag("open_termux_setup_guide_button")
                     ) {
-                        Icon(Icons.Outlined.OpenInNew, contentDescription = null, modifier = Modifier.size(NexaIconSize.xs))
+                        Icon(Icons.Outlined.Terminal, contentDescription = null, modifier = Modifier.size(NexaIconSize.xs))
                         Spacer(Modifier.width(6.dp))
-                        Text("Open Termux")
+                        Text(if (bridgeHealth.connected) "Setup Guide" else "1-Paste Setup", maxLines = 1)
+                    }
+                    if (termuxStatus.isTermuxInstalled) {
+                        OutlinedButton(
+                            onClick = onLaunchTermux,
+                            shape = RoundedCornerShape(NexaRadius.pill),
+                            modifier = Modifier
+                                .weight(1f)
+                                .defaultMinSize(minHeight = NexaTouchTarget.minSize)
+                        ) {
+                            Icon(Icons.Outlined.OpenInNew, contentDescription = null, modifier = Modifier.size(NexaIconSize.xs))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Open Termux", maxLines = 1)
+                        }
                     }
                 }
             }
@@ -343,6 +360,19 @@ fun SettingsScreen(
                 bridgeHealth = bridgeHealth,
                 onSetLinuxEnvironmentMode = onSetLinuxEnvironmentMode,
                 onGetLinuxDistroSetupGuide = onGetLinuxDistroSetupGuide
+            )
+        }
+
+        // 2A-2. Multi-Account XDG Profile Switcher
+        item {
+            MultiProfileAccountsCard(
+                settings = settings,
+                isTermuxInstalled = termuxStatus.isTermuxInstalled,
+                onSelectProfile = onSelectProfile,
+                onAddProfile = onAddProfile,
+                onRemoveProfile = onRemoveProfile,
+                onGetProfileLoginCommand = onGetProfileLoginCommand,
+                onLaunchTermux = onLaunchTermux
             )
         }
 
@@ -497,37 +527,140 @@ fun SettingsScreen(
     }
 
     if (showBridgeScriptDialog) {
+        val onePasteInstaller = remember(settings.bridgePort, bridgeTokenPreview) { onGetBridgeOnePasteInstaller() }
         val setupCommands = remember(settings.bridgePort, bridgeTokenPreview) { onGetBridgeSetupCommands() }
         val scriptSource = remember { onGetBridgeScriptSource() }
+        var copiedOnePaste by remember { mutableStateOf(false) }
+        var copiedRestart by remember { mutableStateOf(false) }
+        var showManualInspection by remember { mutableStateOf(false) }
+
         AlertDialog(
             onDismissRequest = { showBridgeScriptDialog = false },
-            title = { Text("Termux Loopback Bridge Setup") },
+            title = { Text("Termux Loopback Bridge Guide") },
             text = {
                 Column(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(NexaSpacing.sm)
                 ) {
                     Text(
-                        "Binds strictly to 127.0.0.1 with constant-time Bearer token auth and shell=False.",
-                        style = MaterialTheme.typography.bodySmall
+                        text = "Follow these 4 steps to connect Nexa Agent Hub to Termux locally on 127.0.0.1:${settings.bridgePort} (no cloud relay, shell=False):",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    TerminalOutputBlock(title = "Setup Commands", stdout = setupCommands)
-                    OutlinedButton(
-                        onClick = { clipboard.setText(AnnotatedString(setupCommands)) },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(NexaIconSize.xs))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Copy Setup Commands")
+                    PrecisionSectionGroup {
+                        Column(
+                            modifier = Modifier.padding(NexaSpacing.sm),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text("1. Install Termux (F-Droid / GitHub build, not outdated Play Store version).", style = MaterialTheme.typography.bodySmall)
+                            Text("2. Tap 'Copy 1-Paste Full Setup' below. It automatically enables allow-external-apps, installs python & git, writes nexa_termux_bridge.py, saves start.sh, and launches the bridge.", style = MaterialTheme.typography.bodySmall)
+                            Text("3. Open Termux, long-press → Paste → Enter. Wait until you see: 'Nexa Termux Bridge listening on http://127.0.0.1:${settings.bridgePort}'.", style = MaterialTheme.typography.bodySmall)
+                            Text("4. Return here and tap 'Probe Now' — status turns green Connected.", style = MaterialTheme.typography.bodySmall)
+                        }
                     }
-                    TerminalOutputBlock(title = "~/.nexa-bridge/nexa_termux_bridge.py", stdout = scriptSource)
-                    OutlinedButton(
-                        onClick = { clipboard.setText(AnnotatedString(scriptSource)) },
-                        modifier = Modifier.fillMaxWidth()
+
+                    Button(
+                        onClick = {
+                            clipboard.setText(AnnotatedString(onePasteInstaller))
+                            copiedOnePaste = true
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = NexaTouchTarget.minSize)
+                            .testTag("copy_one_paste_bridge_button")
                     ) {
                         Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(NexaIconSize.xs))
                         Spacer(Modifier.width(6.dp))
-                        Text("Copy Python Script")
+                        Text(if (copiedOnePaste) "Copied! Now Paste in Termux" else "Copy 1-Paste Full Setup")
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(NexaSpacing.xs)
+                    ) {
+                        if (termuxStatus.isTermuxInstalled) {
+                            OutlinedButton(
+                                onClick = onLaunchTermux,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .defaultMinSize(minHeight = NexaTouchTarget.minSize)
+                            ) {
+                                Icon(Icons.Outlined.OpenInNew, contentDescription = null, modifier = Modifier.size(NexaIconSize.xs))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Open Termux", maxLines = 1)
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onRefreshBridge,
+                            modifier = Modifier
+                                .weight(1f)
+                                .defaultMinSize(minHeight = NexaTouchTarget.minSize)
+                        ) {
+                            Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(NexaIconSize.xs))
+                            Spacer(Modifier.width(4.dp))
+                            Text(if (bridgeHealth.connected) "Connected" else "Probe Now", maxLines = 1)
+                        }
+                    }
+
+                    if (termuxStatus.isTermuxInstalled && termuxStatus.hasRunCommandPermission && !bridgeHealth.connected) {
+                        OutlinedButton(
+                            onClick = onStartSavedBridgeViaRunCommand,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = NexaTouchTarget.minSize)
+                        ) {
+                            Icon(Icons.Outlined.Terminal, contentDescription = null, modifier = Modifier.size(NexaIconSize.xs))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Start Saved Bridge via Termux RUN_COMMAND")
+                        }
+                    }
+
+                    TerminalOutputBlock(
+                        title = "Next Time (Quick Start in Termux)",
+                        stdout = "bash ~/.nexa-bridge/start.sh"
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            clipboard.setText(AnnotatedString("bash ~/.nexa-bridge/start.sh"))
+                            copiedRestart = true
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = NexaTouchTarget.minSize)
+                    ) {
+                        Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(NexaIconSize.xs))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (copiedRestart) "Copied Quick Start Command" else "Copy Quick Start Command")
+                    }
+
+                    TextButton(
+                        onClick = { showManualInspection = !showManualInspection },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = NexaTouchTarget.minSize)
+                    ) {
+                        Text(if (showManualInspection) "Hide Full Script & Manual Commands" else "Inspect Full Script & Manual Commands")
+                    }
+
+                    if (showManualInspection) {
+                        TerminalOutputBlock(title = "Manual Setup Commands", stdout = setupCommands)
+                        OutlinedButton(
+                            onClick = { clipboard.setText(AnnotatedString(setupCommands)) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(NexaIconSize.xs))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Copy Manual Commands")
+                        }
+                        TerminalOutputBlock(title = "~/.nexa-bridge/nexa_termux_bridge.py", stdout = scriptSource)
+                        OutlinedButton(
+                            onClick = { clipboard.setText(AnnotatedString(scriptSource)) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(NexaIconSize.xs))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Copy Python Script")
+                        }
                     }
                 }
             },
@@ -566,6 +699,8 @@ fun SettingsScreen(
     }
 
     if (showRuntimeGuidesDialog) {
+        val agyGuide = remember { onGetAntigravityGuide() }
+        val ocGuide = remember { onGetOpenCodeGuide() }
         AlertDialog(
             onDismissRequest = { showRuntimeGuidesDialog = false },
             title = { Text("CLI Runtime Guides") },
@@ -574,8 +709,24 @@ fun SettingsScreen(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(NexaSpacing.sm)
                 ) {
-                    TerminalOutputBlock(title = "Antigravity CLI (ARM64 Termux)", stdout = onGetAntigravityGuide())
-                    TerminalOutputBlock(title = "OpenCode (No Forced Login)", stdout = onGetOpenCodeGuide())
+                    TerminalOutputBlock(title = "Antigravity CLI (ARM64 Termux)", stdout = agyGuide)
+                    OutlinedButton(
+                        onClick = { clipboard.setText(AnnotatedString(agyGuide)) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(NexaIconSize.xs))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Copy Antigravity Setup")
+                    }
+                    TerminalOutputBlock(title = "OpenCode (No Forced Login)", stdout = ocGuide)
+                    OutlinedButton(
+                        onClick = { clipboard.setText(AnnotatedString(ocGuide)) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(NexaIconSize.xs))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Copy OpenCode Setup")
+                    }
                 }
             },
             confirmButton = {

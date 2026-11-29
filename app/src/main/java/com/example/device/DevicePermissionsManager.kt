@@ -1,6 +1,8 @@
 package com.example.device
 
 import android.Manifest
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -8,6 +10,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.accessibility.AccessibilityManager
 import androidx.core.content.ContextCompat
 import com.example.execution.elevated.ElevatedBridgeManager
 import com.example.execution.termux.TermuxEnvironmentDetector
@@ -61,6 +64,7 @@ class DevicePermissionsManager(private val context: Context) {
 
         val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val batteryUnrestricted = powerManager?.isIgnoringBatteryOptimizations(context.packageName) ?: false
+        val accessibilityGranted = accessibilityConnected || isAccessibilityServiceEnabledInSystem()
 
         return DevicePermissionSnapshot(
             storageFolderGranted = storageGranted,
@@ -69,9 +73,35 @@ class DevicePermissionsManager(private val context: Context) {
             notificationsRequiredByOs = notifRequired,
             termuxRunCommandGranted = termuxGranted,
             shizukuApiGranted = shizukuGranted,
-            accessibilityConnected = accessibilityConnected,
+            accessibilityConnected = accessibilityGranted,
             batteryUnrestricted = batteryUnrestricted
         )
+    }
+
+    private fun isAccessibilityServiceEnabledInSystem(): Boolean {
+        val expectedComponent = ComponentName(context, NexaAccessibilityService::class.java)
+        val expectedFull = expectedComponent.flattenToString()
+        val expectedShort = expectedComponent.flattenToShortString()
+
+        val am = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+        val enabledList = runCatching {
+            am?.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK).orEmpty()
+        }.getOrDefault(emptyList())
+        if (enabledList.any { info ->
+                val svc = info.resolveInfo?.serviceInfo ?: return@any false
+                svc.packageName == context.packageName && svc.name == NexaAccessibilityService::class.java.name
+            }
+        ) {
+            return true
+        }
+
+        val enabledSetting = runCatching {
+            Settings.Secure.getString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+        }.getOrNull().orEmpty()
+        return enabledSetting.split(':').any { entry ->
+            entry.equals(expectedFull, ignoreCase = true) ||
+                entry.equals(expectedShort, ignoreCase = true)
+        }
     }
 
     fun persistSafFolderPermission(treeUri: Uri): Result<String> = runCatching {

@@ -98,6 +98,39 @@ object DeviceToolRegistry {
             reversible = true
         ),
         ToolDefinition(
+            toolId = "git.list_worktrees",
+            displayName = "List Git Worktrees",
+            category = "Git",
+            description = "List active isolated Git worktrees for concurrent multi-agent tasks.",
+            riskTier = RiskTier.TIER_0_READ_ONLY,
+            permissionClass = CommandPermissionClass.READ_ONLY,
+            minimumAccessMode = DeviceAccessMode.WORKSPACE_ONLY,
+            reversible = true
+        ),
+        ToolDefinition(
+            toolId = "git.create_worktree",
+            displayName = "Create Isolated Git Worktree",
+            category = "Git",
+            description = "Create an isolated Git worktree branch inside .nexa-worktrees/ for multi-agent parallel work.",
+            riskTier = RiskTier.TIER_2_STATE_CHANGE,
+            permissionClass = CommandPermissionClass.WORKSPACE_WRITE,
+            minimumAccessMode = DeviceAccessMode.WORKSPACE_ONLY,
+            requiredArguments = listOf("branch"),
+            optionalArguments = listOf("baseRef"),
+            reversible = true
+        ),
+        ToolDefinition(
+            toolId = "git.remove_worktree",
+            displayName = "Remove Git Worktree",
+            category = "Git",
+            description = "Cleanly remove a Nexa-managed isolated Git worktree inside .nexa-worktrees/.",
+            riskTier = RiskTier.TIER_2_STATE_CHANGE,
+            permissionClass = CommandPermissionClass.WORKSPACE_WRITE,
+            minimumAccessMode = DeviceAccessMode.WORKSPACE_ONLY,
+            requiredArguments = listOf("branch"),
+            reversible = false
+        ),
+        ToolDefinition(
             toolId = "terminal.execute",
             displayName = "Execute Termux Command",
             category = "Terminal",

@@ -605,7 +605,7 @@ fun PermissionsAndStorageCard(
                 "Optional: Enable in Android Settings for semantic UI inspection"
             },
             granted = snapshot.accessibilityConnected,
-            actionLabel = "Configure",
+            actionLabel = if (snapshot.accessibilityConnected) "OK" else "Configure",
             onClick = onOpenAccessibilityDisclosure,
             tag = "permission_accessibility_button"
         )
@@ -619,7 +619,7 @@ fun PermissionsAndStorageCard(
                 "Recommended to prevent Android Doze from killing active agent runs"
             },
             granted = snapshot.batteryUnrestricted,
-            actionLabel = "Settings",
+            actionLabel = if (snapshot.batteryUnrestricted) "OK" else "Settings",
             onClick = onOpenBatterySettings,
             tag = "permission_battery_button"
         )

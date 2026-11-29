@@ -1,6 +1,8 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,22 +21,38 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.automirrored.outlined.Chat
+import androidx.compose.material.icons.automirrored.outlined.Send
+import androidx.compose.material.icons.outlined.Extension
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Groups
+import androidx.compose.material.icons.outlined.HelpOutline
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -47,6 +65,7 @@ import com.example.core.database.ApprovalRequestEntity
 import com.example.core.database.ExecutionEventEntity
 import com.example.core.database.TaskEntity
 import com.example.core.database.WorkspaceEntity
+import com.example.core.model.AgentPermissionPreset
 import com.example.core.model.DeviceAccessMode
 import com.example.core.model.TaskStatus
 import com.example.execution.termux.BridgeHealthResponse
@@ -56,13 +75,17 @@ import com.example.ui.components.BentoTile
 import com.example.ui.components.OrchestrationCoreStage
 import com.example.ui.components.PrecisionHairlineDivider
 import com.example.ui.components.SectionHeader
+import com.example.ui.components.SegmentedCapsuleBar
 import com.example.ui.components.StatusDotLabel
 import com.example.ui.components.TactileGlassCapsuleScrubber
 import com.example.ui.components.TactileGlassCircleButton
 import com.example.ui.theme.LocalNexaColors
 import com.example.ui.theme.MonoMetricStyle
+import com.example.ui.theme.NexaBorder
 import com.example.ui.theme.NexaIconSize
+import com.example.ui.theme.NexaRadius
 import com.example.ui.theme.NexaSpacing
+import com.example.ui.theme.NexaTouchTarget
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -79,8 +102,14 @@ fun HomeDashboardScreen(
     bridgeHealth: BridgeHealthResponse,
     runState: OrchestrationRunState,
     accessMode: DeviceAccessMode,
+    permissionPreset: AgentPermissionPreset = AgentPermissionPreset.ASK_PERMISSION,
     maxConcurrency: Int = 2,
     onSetMaxConcurrency: (Int) -> Unit = {},
+    onSelectPermissionPreset: (AgentPermissionPreset) -> Unit = {},
+    onOpenAgentChat: () -> Unit = {},
+    onQuickDispatchToWorkspace: (workspace: WorkspaceEntity, prompt: String, agentId: String?) -> Unit = { _, _, _ -> },
+    onOpenWorkspaceMcpSetup: (workspaceId: String) -> Unit = {},
+    onOpenUsageGuide: () -> Unit = {},
     onRefreshBridge: () -> Unit,
     onOpenWorkspace: (String) -> Unit,
     onNavigateToTeams: () -> Unit,
@@ -94,7 +123,13 @@ fun HomeDashboardScreen(
     val activeAgents = agents.count {
         it.status == "RUNNING" || it.status == "PLANNING" || it.status == "WAITING_APPROVAL"
     }
-    val featuredWorkspace = workspaces.firstOrNull()
+    var selectedWorkspaceId by remember(workspaces) {
+        mutableStateOf(workspaces.firstOrNull()?.id)
+    }
+    val featuredWorkspace = workspaces.firstOrNull { it.id == selectedWorkspaceId } ?: workspaces.firstOrNull()
+    var selectedBotAgentId by remember { mutableStateOf<String?>(null) }
+    var quickPrompt by remember { mutableStateOf("") }
+    var showProjectPickerDialog by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -115,7 +150,7 @@ fun HomeDashboardScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
-                        text = if (runState.isRunning) runState.currentStage.label else "Workspace Control",
+                        text = if (runState.isRunning) runState.currentStage.label else "AI Agent Bot",
                         style = MaterialTheme.typography.headlineMedium,
                         color = MaterialTheme.colorScheme.onBackground,
                         maxLines = 1,
@@ -123,21 +158,19 @@ fun HomeDashboardScreen(
                     )
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(NexaSpacing.xs)) {
-                    if (featuredWorkspace != null) {
-                        TactileGlassCircleButton(
-                            icon = Icons.AutoMirrored.Outlined.Chat,
-                            contentDescription = "Open Agent Chat & Planner",
-                            onClick = { onOpenWorkspace(featuredWorkspace.id) },
-                            size = 48.dp,
-                            active = true,
-                            modifier = Modifier.testTag("home_open_agent_chat_button")
-                        )
-                    }
+                    TactileGlassCircleButton(
+                        icon = Icons.Outlined.HelpOutline,
+                        contentDescription = "Panduan Cara Pakai & Setup",
+                        onClick = onOpenUsageGuide,
+                        size = 48.dp,
+                        modifier = Modifier.testTag("home_open_guide_button")
+                    )
                     TactileGlassCircleButton(
                         icon = Icons.Outlined.Refresh,
                         contentDescription = "Probe Termux bridge",
                         onClick = onRefreshBridge,
-                        size = 48.dp
+                        size = 48.dp,
+                        modifier = Modifier.testTag("refresh_bridge_button")
                     )
                     TactileGlassCircleButton(
                         icon = Icons.Outlined.PowerSettingsNew,
@@ -150,6 +183,165 @@ fun HomeDashboardScreen(
                         modifier = Modifier.testTag("home_stop_all_button")
                     )
                 }
+            }
+        }
+
+        // 1B. Chat-First AI Agent Bot Command Center (Project Directory + Agent Selector + Quick Input + MCP Templates)
+        item {
+            BentoTile(
+                highlighted = true,
+                accentBorder = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "AI CHAT / AGENT BOT",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = "Suruh Agent di Direktori Proyek",
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                    StatusDotLabel(
+                        label = permissionPreset.shortLabel,
+                        color = when (permissionPreset) {
+                            AgentPermissionPreset.SANDBOXED -> nexaColors.success
+                            AgentPermissionPreset.ASK_PERMISSION -> MaterialTheme.colorScheme.primary
+                            AgentPermissionPreset.FULL_ACCESS -> nexaColors.warning
+                        }
+                    )
+                }
+
+                Spacer(Modifier.height(NexaSpacing.xs))
+
+                // 1) Active Project Directory Selector Pill
+                Surface(
+                    shape = RoundedCornerShape(NexaRadius.md),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(NexaBorder.hairline, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(NexaRadius.md))
+                        .clickable {
+                            if (workspaces.size > 1) {
+                                showProjectPickerDialog = true
+                            } else {
+                                onOpenAgentChat()
+                            }
+                        }
+                        .testTag("home_select_project_directory")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.FolderOpen,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(NexaIconSize.sm)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Direktori Proyek: ${featuredWorkspace?.name ?: "Starter Project"}",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = featuredWorkspace?.rootPath ?: "/files/workspaces/starter",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        Text(
+                            text = if (workspaces.size > 1) "Ganti ▾" else "Aktif",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(NexaSpacing.sm))
+
+                // Action Buttons: Open Multi-Session Chat & 1-Tap MCP Templates (Canva, GitHub, dll.)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(NexaSpacing.xs)
+                ) {
+                    Button(
+                        onClick = onOpenAgentChat,
+                        shape = RoundedCornerShape(NexaRadius.pill),
+                        modifier = Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = NexaTouchTarget.minSize)
+                            .testTag("home_open_agent_chat_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Outlined.Chat,
+                            contentDescription = null,
+                            modifier = Modifier.size(NexaIconSize.xs)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Buka Sesi Chat", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            if (featuredWorkspace != null) {
+                                onOpenWorkspaceMcpSetup(featuredWorkspace.id)
+                            } else {
+                                onNavigateToTeams()
+                            }
+                        },
+                        shape = RoundedCornerShape(NexaRadius.pill),
+                        modifier = Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = NexaTouchTarget.minSize)
+                            .testTag("home_open_mcp_setup_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Extension,
+                            contentDescription = null,
+                            modifier = Modifier.size(NexaIconSize.xs)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("MCP (Canva/GitHub)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+
+                Spacer(Modifier.height(NexaSpacing.sm))
+                Text(
+                    text = "Izin Agent: ${permissionPreset.summary}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(NexaSpacing.xs))
+                SegmentedCapsuleBar(
+                    labels = AgentPermissionPreset.entries.map { it.shortLabel },
+                    selectedIndex = permissionPreset.ordinal,
+                    onSelect = { idx -> onSelectPermissionPreset(AgentPermissionPreset.entries[idx]) },
+                    tagPrefix = "home_permission_preset"
+                )
             }
         }
 
@@ -505,5 +697,50 @@ fun HomeDashboardScreen(
                 }
             }
         }
+    }
+
+    if (showProjectPickerDialog) {
+        AlertDialog(
+            onDismissRequest = { showProjectPickerDialog = false },
+            title = { Text("Pilih Direktori Proyek") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(NexaSpacing.xs)) {
+                    workspaces.forEach { ws ->
+                        val isSelected = ws.id == featuredWorkspace?.id
+                        Surface(
+                            shape = RoundedCornerShape(NexaRadius.md),
+                            color = if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(NexaRadius.md))
+                                .clickable {
+                                    selectedWorkspaceId = ws.id
+                                    showProjectPickerDialog = false
+                                }
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Text(
+                                    text = ws.name,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = ws.rootPath,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showProjectPickerDialog = false }) {
+                    Text("Tutup")
+                }
+            }
+        )
     }
 }

@@ -19,4 +19,9 @@ class MainActivity : ComponentActivity() {
             NexaAppRoot(viewModel = viewModel)
         }
     }
+
+    override fun onResume() {
+        super.onResume()
+        viewModel.refreshPermissionSnapshot()
+    }
 }

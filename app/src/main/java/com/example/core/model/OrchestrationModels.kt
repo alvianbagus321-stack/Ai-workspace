@@ -48,6 +48,10 @@ enum class TaskPriority(val label: String) {
 
 enum class MessageType(val label: String) {
     USER_GOAL("User Goal"),
+    STEERING_INSTRUCTION("Steering"),
+    STEERING_EVENT("Steering Event"),
+    PLAN_UPDATED("Plan Updated"),
+    AGENT_HANDOFF("Agent Handoff"),
     COORDINATOR_PLAN("Coordinator Plan"),
     TASK_ASSIGNMENT("Task Assignment"),
     PROGRESS_UPDATE("Progress Update"),
@@ -59,6 +63,13 @@ enum class MessageType(val label: String) {
     FINAL_REPORT("Final Report"),
     DIRECT_AGENT("Agent Message"),
     TEAM_BROADCAST("Broadcast")
+}
+
+enum class ActiveAgentVisualStatus(val label: String) {
+    IDLE("Idle"),
+    PROCESSING("Processing"),
+    PAUSED("Paused"),
+    CONNECTED_TO_MCP("Connected to MCP Tool")
 }
 
 enum class ExecutionLoopStage(val stepIndex: Int, val label: String) {

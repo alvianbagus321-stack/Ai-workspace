@@ -28,6 +28,63 @@ object TermuxBridgeScriptProvider {
         """.trimIndent()
     }
 
+    /**
+     * Generates a single copy-pasteable command for Termux that:
+     * 1) Enables allow-external-apps=true
+     * 2) Installs python & git
+     * 3) Writes ~/.nexa-bridge/nexa_termux_bridge.py automatically
+     * 4) Saves a reusable ~/.nexa-bridge/start.sh launcher (chmod 700)
+     * 5) Starts the loopback bridge immediately on 127.0.0.1:<port>
+     */
+    fun generateOnePasteInstallerCommand(port: Int, token: String): String {
+        val safeToken = token.replace("'", "")
+        return buildString {
+            appendLine("mkdir -p ~/.termux ~/.nexa-bridge && \\")
+            appendLine("(grep -q '^allow-external-apps=true' ~/.termux/termux.properties 2>/dev/null || echo 'allow-external-apps=true' >> ~/.termux/termux.properties) && \\")
+            appendLine("termux-reload-settings 2>/dev/null || true")
+            appendLine("pkg update -y && pkg install -y python git")
+            appendLine("cat << 'NEXA_BRIDGE_EOF' > ~/.nexa-bridge/nexa_termux_bridge.py")
+            appendLine(bridgePythonScript)
+            appendLine("NEXA_BRIDGE_EOF")
+            appendLine("cat << 'NEXA_START_EOF' > ~/.nexa-bridge/start.sh")
+            appendLine("#!/data/data/com.termux/files/usr/bin/bash")
+            appendLine("pkill -f nexa_termux_bridge.py 2>/dev/null || true")
+            appendLine("export NEXA_BRIDGE_TOKEN='$safeToken'")
+            appendLine("export NEXA_BRIDGE_PORT='$port'")
+            appendLine("python3 ~/.nexa-bridge/nexa_termux_bridge.py")
+            appendLine("NEXA_START_EOF")
+            appendLine("chmod 700 ~/.nexa-bridge/start.sh && bash ~/.nexa-bridge/start.sh")
+        }.trimEnd()
+    }
+
+    fun generateQuickRestartCommand(): String = "bash ~/.nexa-bridge/start.sh"
+
+    fun generateProfileLoginCommand(profileId: String): String {
+        val clean = profileId.trim().lowercase().replace(Regex("[^a-z0-9_-]"), "-").ifBlank { "default" }
+        return if (clean == "default") {
+            """
+            # Active profile: default (uses standard Termux home config)
+            # Run official login for your CLI runtime in Termux:
+            agy auth login
+            # Or launch OpenCode (no forced login):
+            opencode
+            """.trimIndent()
+        } else {
+            """
+            # Isolated XDG profile: $clean
+            mkdir -p ~/.nexa-profiles/$clean/config ~/.nexa-profiles/$clean/data ~/.nexa-profiles/$clean/cache
+            export XDG_CONFIG_HOME="${'$'}HOME/.nexa-profiles/$clean/config"
+            export XDG_DATA_HOME="${'$'}HOME/.nexa-profiles/$clean/data"
+            export XDG_CACHE_HOME="${'$'}HOME/.nexa-profiles/$clean/cache"
+            export NEXA_PROFILE="$clean"
+
+            # Now sign in with your official CLI inside this isolated profile:
+            agy auth login
+            # (Or run any other CLI such as: opencode, claude, codex)
+            """.trimIndent()
+        }
+    }
+
     fun generateUninstallCommands(): String {
         return """
             # Stop running Nexa bridge and remove bridge files
@@ -175,13 +232,24 @@ object TermuxBridgeScriptProvider {
                     args = body.get("args")
                     cwd = body.get("cwd") or os.getcwd()
                     timeout = min(int(body.get("timeoutSec", 30)), 120)
+                    raw_env = body.get("env")
                     if not isinstance(args, list) or not args or not all(isinstance(a, str) for a in args):
                         return self._send_json(400, {"error": "args must be a non-empty list of strings"})
+                    allowed_env_keys = {"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "NEXA_PROFILE"}
+                    proc_env = os.environ.copy()
+                    if isinstance(raw_env, dict):
+                        for k, v in raw_env.items():
+                            if k in allowed_env_keys and isinstance(v, str) and v.strip():
+                                expanded = os.path.expanduser(v.strip())
+                                if k.startswith("XDG_"):
+                                    os.makedirs(expanded, exist_ok=True)
+                                proc_env[k] = expanded
                     started = time.time()
                     try:
                         proc = subprocess.run(
                             args,
                             cwd=cwd,
+                            env=proc_env,
                             capture_output=True,
                             text=True,
                             timeout=timeout,

@@ -15,6 +15,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         AgentTeamEntity::class,
         AgentEntity::class,
         TaskEntity::class,
+        ChatSessionEntity::class,
         AgentMessageEntity::class,
         ApprovalRequestEntity::class,
         ExecutionEventEntity::class,
@@ -23,7 +24,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         PromptInstructionEntity::class,
         ExternalToolEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class NexaDatabase : RoomDatabase() {
@@ -122,6 +123,29 @@ abstract class NexaDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_4_5: Migration = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `chat_sessions` (
+                        `id` TEXT NOT NULL,
+                        `workspaceId` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `selectedAgentId` TEXT,
+                        `selectedAgentName` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_chat_sessions_workspaceId` ON `chat_sessions` (`workspaceId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_chat_sessions_updatedAt` ON `chat_sessions` (`updatedAt`)")
+                db.execSQL("ALTER TABLE `agent_messages` ADD COLUMN `sessionId` TEXT NOT NULL DEFAULT 'session_default'")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_agent_messages_sessionId` ON `agent_messages` (`sessionId`)")
+            }
+        }
+
         fun getInstance(context: Context): NexaDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -129,7 +153,8 @@ abstract class NexaDatabase : RoomDatabase() {
                     NexaDatabase::class.java,
                     "nexa_agent_hub.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                    .fallbackToDestructiveMigration()
                     .build()
                     .also { INSTANCE = it }
             }
