@@ -231,6 +231,12 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
     private val _bridgeTokenPreview = MutableStateFlow(secretManager.getRedactedTokenPreview())
     val bridgeTokenPreview: StateFlow<String> = _bridgeTokenPreview.asStateFlow()
 
+    private val _discoveredOpenCodeModels = MutableStateFlow<List<String>>(emptyList())
+    val discoveredOpenCodeModels: StateFlow<List<String>> = _discoveredOpenCodeModels.asStateFlow()
+
+    private val _isScanningModels = MutableStateFlow(false)
+    val isScanningModels: StateFlow<Boolean> = _isScanningModels.asStateFlow()
+
     val feasibilityMatrix: StateFlow<List<FeasibilityMatrixItem>> = combine(
         termuxStatus,
         bridgeHealth,
@@ -294,14 +300,26 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectAgentForSession(session: ChatSessionEntity, selectedAgent: AgentEntity?) {
         viewModelScope.launch {
-            val label = selectedAgent?.let { "${it.name} (${it.role})" } ?: "Auto (Squad Coordinator)"
+            val label = selectedAgent?.let { "${it.name} (${it.role})" } ?: "Auto (Squad Paralel)"
             repository.updateChatSession(
                 session.copy(
                     selectedAgentId = selectedAgent?.id,
                     selectedAgentName = label
                 )
             )
-            _toastBanner.value = "Agent sesi '${session.title}' diubah ke $label."
+            _toastBanner.value = "Target chat diubah ke $label."
+        }
+    }
+
+    fun selectAllSquadForSession(session: ChatSessionEntity) {
+        viewModelScope.launch {
+            repository.updateChatSession(
+                session.copy(
+                    selectedAgentId = OrchestrationEngine.ALL_SQUAD_AGENT_ID,
+                    selectedAgentName = "Semua Squad (Paralel)"
+                )
+            )
+            _toastBanner.value = "Mode Semua Squad aktif — semua agent (OpenCode & Antigravity) akan menjawab paralel."
         }
     }
 
@@ -1191,7 +1209,7 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateAgentRuntime(agent: AgentEntity, newRuntimeId: String) {
         viewModelScope.launch {
-            val newModelLabel = when (newRuntimeId) {
+            val runtimeLabel = when (newRuntimeId) {
                 "rt_opencode" -> "OpenCode (Distro Debian)"
                 "rt_antigravity_agyd" -> "Antigravity (agyd)"
                 "rt_antigravity_debian" -> "Antigravity (agy Debian)"
@@ -1199,13 +1217,77 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
                 "rt_antigravity_cli" -> "Antigravity (Auto: agyd / Debian / Termux)"
                 else -> agent.modelLabel
             }
+            val keepExistingCustomModel = agent.modelLabel.isNotBlank() &&
+                !agent.modelLabel.contains(" ") &&
+                !agent.modelLabel.contains("(") &&
+                !agent.modelLabel.equals("default", ignoreCase = true)
             repository.upsertAgent(
                 agent.copy(
                     runtimeId = newRuntimeId,
-                    modelLabel = newModelLabel
+                    modelLabel = if (keepExistingCustomModel) agent.modelLabel else runtimeLabel
                 )
             )
-            _toastBanner.value = "Runtime '${agent.name}' diubah ke $newModelLabel."
+            _toastBanner.value = "Runtime '${agent.name}' diubah ke $runtimeLabel."
+        }
+    }
+
+    fun updateAgentModel(agent: AgentEntity, newModel: String) {
+        viewModelScope.launch {
+            val trimmed = newModel.trim()
+            val savedModel = if (trimmed.isBlank() || trimmed.equals("default", ignoreCase = true)) {
+                "Default"
+            } else {
+                trimmed
+            }
+            repository.upsertAgent(agent.copy(modelLabel = savedModel))
+            _toastBanner.value = "Model '${agent.name}' diubah ke $savedModel."
+        }
+    }
+
+    fun scanAvailableCliModels() {
+        viewModelScope.launch {
+            if (_isScanningModels.value) return@launch
+            _isScanningModels.value = true
+            try {
+                val port = settings.value.bridgePort
+                val script = """
+                    if command -v proot-distro >/dev/null 2>&1; then
+                      proot-distro login debian --shared-tmp -- bash -lc '
+                        [ -f /root/.bashrc ] && . /root/.bashrc >/dev/null 2>&1 || true
+                        export PATH="/root/.opencode/bin:/root/.local/bin:/root/.bun/bin:/root/.npm-global/bin:/root/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${'$'}PATH"
+                        for EXTRA_D in /root/.nvm/versions/node/*/bin; do [ -d "${'$'}EXTRA_D" ] && PATH="${'$'}EXTRA_D:${'$'}PATH"; done
+                        opencode models 2>/dev/null || true
+                      '
+                    fi
+                """.trimIndent()
+                val res = termuxBridgeClient.executeCommand(
+                    port = port,
+                    args = listOf("sh", "-c", script),
+                    workingDir = "",
+                    timeoutSec = 25
+                )
+                val ansi = Regex("\u001B\\[[;?0-9]*[a-zA-Z]")
+                val models = res.stdout
+                    .replace(ansi, "")
+                    .lineSequence()
+                    .map { it.trim() }
+                    .filter { line ->
+                        line.isNotBlank() &&
+                            !line.contains(" ") &&
+                            (line.contains("/") || line.contains("-") || line.contains(".")) &&
+                            line.length in 3..90
+                    }
+                    .distinct()
+                    .toList()
+                if (models.isNotEmpty()) {
+                    _discoveredOpenCodeModels.value = models
+                    _toastBanner.value = "Ditemukan ${models.size} model dari OpenCode CLI (Debian)."
+                } else {
+                    _toastBanner.value = "Tidak ada daftar model terdeteksi — kamu tetap bisa pilih preset atau ketik ID model manual."
+                }
+            } finally {
+                _isScanningModels.value = false
+            }
         }
     }
 

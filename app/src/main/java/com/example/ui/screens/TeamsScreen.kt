@@ -19,8 +19,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Chat
 import androidx.compose.material.icons.outlined.Add
@@ -28,6 +30,7 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Groups
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.PersonAdd
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -38,6 +41,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -93,6 +97,10 @@ fun TeamsScreen(
     onRemoveAgent: (String) -> Unit,
     onUpdateTeamMode: (AgentTeamEntity, OrchestrationMode) -> Unit,
     onUpdateAgentRuntime: (AgentEntity, String) -> Unit = { _, _ -> },
+    discoveredOpenCodeModels: List<String> = emptyList(),
+    isScanningModels: Boolean = false,
+    onUpdateAgentModel: (AgentEntity, String) -> Unit = { _, _ -> },
+    onScanAvailableModels: () -> Unit = {},
     onDownloadSkillFromUrl: (url: String, optionalName: String, category: String) -> Unit,
     onCreateCustomSkill: (name: String, category: String, description: String, markdown: String, shared: Boolean) -> Unit,
     onToggleSkillEnabled: (String, Boolean) -> Unit,
@@ -594,10 +602,40 @@ fun TeamsScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+                    Text("Model AI", style = MaterialTheme.typography.labelLarge)
+                    val addPresets = remember(runtimeId, discoveredOpenCodeModels) {
+                        val isOpenCode = runtimeId.contains("opencode", ignoreCase = true)
+                        buildList {
+                            add("Runtime default")
+                            if (isOpenCode) {
+                                addAll(discoveredOpenCodeModels)
+                                add("opencode/big-pickle")
+                                add("gemini-2.5-pro")
+                                add("gemini-2.5-flash")
+                                add("claude-sonnet-4-5")
+                                add("gpt-4.1")
+                                add("deepseek-r1")
+                            } else {
+                                add("gemini-2.5-pro")
+                                add("gemini-2.5-flash")
+                                add("claude-sonnet-4-5")
+                                add("gpt-4.1")
+                            }
+                        }.distinct()
+                    }
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(addPresets) { preset ->
+                            FilterChip(
+                                selected = modelLabel.equals(preset, ignoreCase = true),
+                                onClick = { modelLabel = preset },
+                                label = { Text(preset, maxLines = 1) }
+                            )
+                        }
+                    }
                     OutlinedTextField(
                         value = modelLabel,
                         onValueChange = { modelLabel = it },
-                        label = { Text("Model / Provider Note") },
+                        label = { Text("Model ID (contoh: gemini-2.5-pro)") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -619,6 +657,27 @@ fun TeamsScreen(
 
     inspectedAgent?.let { agent ->
         val rt = runtimes.firstOrNull { it.id == agent.runtimeId }
+        var modelDraft by remember(agent.id, agent.modelLabel) { mutableStateOf(agent.modelLabel) }
+        val isOpenCodeAgent = agent.runtimeId.contains("opencode", ignoreCase = true)
+        val modelPresets = remember(agent.runtimeId, discoveredOpenCodeModels) {
+            buildList {
+                add("Runtime default")
+                if (isOpenCodeAgent) {
+                    addAll(discoveredOpenCodeModels)
+                    add("opencode/big-pickle")
+                    add("gemini-2.5-pro")
+                    add("gemini-2.5-flash")
+                    add("claude-sonnet-4-5")
+                    add("gpt-4.1")
+                    add("deepseek-r1")
+                } else {
+                    add("gemini-2.5-pro")
+                    add("gemini-2.5-flash")
+                    add("claude-sonnet-4-5")
+                    add("gpt-4.1")
+                }
+            }.distinct()
+        }
         ModalBottomSheet(
             onDismissRequest = { inspectedAgent = null },
             containerColor = MaterialTheme.colorScheme.surface,
@@ -627,6 +686,7 @@ fun TeamsScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = NexaSpacing.md)
                     .padding(bottom = NexaSpacing.lg),
                 verticalArrangement = Arrangement.spacedBy(NexaSpacing.sm)
@@ -664,6 +724,70 @@ fun TeamsScreen(
                             },
                             label = { Text(candidateRt.displayName) }
                         )
+                    }
+                }
+
+                Text(
+                    text = "Ganti Model AI",
+                    style = MaterialTheme.typography.labelLarge
+                )
+                if (isOpenCodeAgent) {
+                    OutlinedButton(
+                        onClick = onScanAvailableModels,
+                        enabled = !isScanningModels,
+                        shape = RoundedCornerShape(NexaRadius.pill),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = NexaTouchTarget.minSize)
+                            .testTag("teams_scan_models_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Refresh,
+                            contentDescription = "Scan model OpenCode",
+                            modifier = Modifier.size(NexaIconSize.sm)
+                        )
+                        Spacer(Modifier.width(NexaSpacing.xs))
+                        Text(
+                            if (isScanningModels) "Memindai model dari OpenCode CLI..."
+                            else "Scan Model dari OpenCode CLI (${discoveredOpenCodeModels.size})"
+                        )
+                    }
+                }
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(modelPresets) { preset ->
+                        FilterChip(
+                            selected = modelDraft.equals(preset, ignoreCase = true),
+                            onClick = { modelDraft = preset },
+                            label = { Text(preset, maxLines = 1) }
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(NexaSpacing.xs),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = modelDraft,
+                        onValueChange = { modelDraft = it },
+                        label = { Text("Model ID") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("teams_agent_model_input")
+                    )
+                    Button(
+                        onClick = {
+                            val normalized = modelDraft.trim().ifBlank { "Runtime default" }
+                            onUpdateAgentModel(agent, normalized)
+                            inspectedAgent = agent.copy(modelLabel = normalized)
+                        },
+                        shape = RoundedCornerShape(NexaRadius.md),
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = NexaTouchTarget.minSize)
+                            .testTag("teams_save_agent_model_button")
+                    ) {
+                        Text("Simpan")
                     }
                 }
 

@@ -38,8 +38,11 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.Groups
+import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.PowerSettingsNew
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material.icons.outlined.Tune
@@ -143,6 +146,11 @@ fun WorkspaceDetailScreen(
     onCreateSession: (title: String, selectedAgent: AgentEntity?) -> Unit = { _, _ -> },
     onDeleteSession: (String) -> Unit = {},
     onSelectSessionAgent: (AgentEntity?) -> Unit = {},
+    onSelectAllSquad: () -> Unit = {},
+    discoveredOpenCodeModels: List<String> = emptyList(),
+    isScanningModels: Boolean = false,
+    onUpdateAgentModel: (AgentEntity, String) -> Unit = { _, _ -> },
+    onScanAvailableModels: () -> Unit = {},
     onInstallMcpTemplate: (McpServerTemplate, String) -> Unit = { _, _ -> },
     onAddCustomMcp: (name: String, binary: String, args: String, envVar: String, description: String) -> Unit = { _, _, _, _, _ -> },
     onToggleMcpEnabled: (String, Boolean) -> Unit = { _, _ -> },
@@ -185,6 +193,7 @@ fun WorkspaceDetailScreen(
     var showPlanSheet by remember { mutableStateOf(false) }
     var showAgentControlsSheet by remember { mutableStateOf(false) }
     var showAttachmentSheet by remember { mutableStateOf(false) }
+    var showModelPickerDialog by remember { mutableStateOf(false) }
 
     val projectDirPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
@@ -270,16 +279,30 @@ fun WorkspaceDetailScreen(
     }
     val latestPlanVersionNum = workspacePlanVersions.lastOrNull()?.versionNumber ?: runState.currentPlanVersion
 
+    val isAllSquadSelected = activeSession?.selectedAgentId == com.example.orchestration.OrchestrationEngine.ALL_SQUAD_AGENT_ID
     val selectedSessionAgent = remember(activeSession?.selectedAgentId, availableAgents) {
-        activeSession?.selectedAgentId?.let { id -> availableAgents.firstOrNull { it.id == id } }
+        activeSession?.selectedAgentId
+            ?.takeIf { it != com.example.orchestration.OrchestrationEngine.ALL_SQUAD_AGENT_ID }
+            ?.let { id -> availableAgents.firstOrNull { it.id == id } }
     }
-    val defaultTeamCoordinator = remember(workspace.defaultTeamId, availableAgents) {
-        availableAgents.firstOrNull { it.teamId == workspace.defaultTeamId && it.role == "COORDINATOR" }
-            ?: availableAgents.firstOrNull { it.teamId == workspace.defaultTeamId }
-            ?: availableAgents.firstOrNull()
+    val workspaceSquadAgents = remember(workspace.defaultTeamId, availableAgents) {
+        availableAgents.filter { it.teamId == workspace.defaultTeamId }.ifEmpty { availableAgents }
     }
-    val activeAgentName = selectedSessionAgent?.name ?: defaultTeamCoordinator?.name ?: "Atlas Coordinator"
-    val activeAgentRole = selectedSessionAgent?.role ?: "Auto Squad"
+    val defaultTeamCoordinator = remember(workspaceSquadAgents) {
+        workspaceSquadAgents.firstOrNull { it.role == "COORDINATOR" }
+            ?: workspaceSquadAgents.firstOrNull()
+    }
+    val activeModelAgent = selectedSessionAgent ?: defaultTeamCoordinator
+    val activeAgentName = when {
+        isAllSquadSelected -> "Semua Squad (${workspaceSquadAgents.size} Agent)"
+        selectedSessionAgent != null -> selectedSessionAgent.name
+        else -> defaultTeamCoordinator?.name ?: "Atlas Coordinator"
+    }
+    val activeAgentRole = when {
+        isAllSquadSelected -> "Paralel"
+        selectedSessionAgent != null -> selectedSessionAgent.role
+        else -> "Auto Squad"
+    }
 
     val tabs = listOf("Chat", "MCP ($mcpCount)", "Files", "Plan (${tasks.size})", "Console")
 
@@ -397,6 +420,12 @@ fun WorkspaceDetailScreen(
                 activeSession = activeSession,
                 activeAgentName = activeAgentName,
                 activeAgentRole = activeAgentRole,
+                squadAgents = workspaceSquadAgents,
+                activeModelAgent = activeModelAgent,
+                isAllSquadSelected = isAllSquadSelected,
+                onSelectAllSquad = onSelectAllSquad,
+                onSelectSessionAgent = onSelectSessionAgent,
+                onOpenModelPicker = { showModelPickerDialog = true },
                 enabledMcpTools = enabledMcpTools,
                 messages = messages,
                 runState = runState,
@@ -777,6 +806,125 @@ fun WorkspaceDetailScreen(
             }
         )
     }
+
+    if (showModelPickerDialog) {
+        var targetAgentForModel by remember(activeModelAgent, workspaceSquadAgents) {
+            mutableStateOf(activeModelAgent ?: workspaceSquadAgents.firstOrNull())
+        }
+        var modelDraft by remember(targetAgentForModel?.id) {
+            val cur = targetAgentForModel?.modelLabel.orEmpty()
+            mutableStateOf(
+                if (cur.contains(" ") || cur.contains("(") || cur.equals("default", ignoreCase = true)) "" else cur
+            )
+        }
+        val isOcAgent = targetAgentForModel?.runtimeId?.contains("opencode", ignoreCase = true) == true
+        val modelChoices = remember(isOcAgent, discoveredOpenCodeModels) {
+            if (isOcAgent) {
+                (listOf("Default") + discoveredOpenCodeModels + listOf(
+                    "opencode/big-pickle",
+                    "opencode/glm-4.7-free",
+                    "google/gemini-2.5-pro",
+                    "google/gemini-2.5-flash",
+                    "anthropic/claude-sonnet-4-5",
+                    "openai/gpt-4o"
+                )).distinct()
+            } else {
+                listOf(
+                    "Default",
+                    "gemini-2.5-pro",
+                    "gemini-2.5-flash",
+                    "claude-sonnet-4-5",
+                    "claude-opus-4-6",
+                    "gpt-4o"
+                )
+            }
+        }
+
+        AlertDialog(
+            onDismissRequest = { showModelPickerDialog = false },
+            title = { Text("Ganti Model AI") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(NexaSpacing.xs)) {
+                    Text(
+                        text = "Pilih agent & model yang akan dipakai saat menjalankan CLI (flag -m):",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (workspaceSquadAgents.size > 1) {
+                        Text("Agent:", style = MaterialTheme.typography.labelLarge)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(workspaceSquadAgents, key = { it.id }) { ag ->
+                                val rtShort = if (ag.runtimeId.contains("opencode", ignoreCase = true)) "OpenCode" else "agy"
+                                FilterChip(
+                                    selected = targetAgentForModel?.id == ag.id,
+                                    onClick = { targetAgentForModel = ag },
+                                    label = { Text("${ag.name} ($rtShort)") }
+                                )
+                            }
+                        }
+                    }
+                    if (isOcAgent) {
+                        OutlinedButton(
+                            onClick = onScanAvailableModels,
+                            enabled = !isScanningModels,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("scan_opencode_models_button")
+                        ) {
+                            Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (isScanningModels) "Memindai model dari Debian..." else "Scan Model dari OpenCode CLI")
+                        }
+                    }
+                    Text("Pilih Preset / Model Terdeteksi:", style = MaterialTheme.typography.labelLarge)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(modelChoices) { choice ->
+                            val isChosen = if (choice == "Default") {
+                                modelDraft.isBlank()
+                            } else {
+                                modelDraft.equals(choice, ignoreCase = true)
+                            }
+                            FilterChip(
+                                selected = isChosen,
+                                onClick = {
+                                    modelDraft = if (choice == "Default") "" else choice
+                                },
+                                label = { Text(choice) }
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = modelDraft,
+                        onValueChange = { modelDraft = it },
+                        label = { Text("Model ID Kustom (kosongkan = Default CLI)") },
+                        placeholder = {
+                            Text(if (isOcAgent) "Contoh: google/gemini-2.5-pro" else "Contoh: gemini-2.5-pro")
+                        },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("custom_model_id_input")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        targetAgentForModel?.let { ag ->
+                            onUpdateAgentModel(ag, modelDraft.ifBlank { "Default" })
+                        }
+                        showModelPickerDialog = false
+                    },
+                    modifier = Modifier.testTag("confirm_save_model_button")
+                ) {
+                    Text("Simpan Model")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showModelPickerDialog = false }) { Text("Batal") }
+            }
+        )
+    }
 }
 
 @Composable
@@ -785,6 +933,12 @@ private fun WorkspaceChatTab(
     activeSession: ChatSessionEntity?,
     activeAgentName: String,
     activeAgentRole: String,
+    squadAgents: List<AgentEntity>,
+    activeModelAgent: AgentEntity?,
+    isAllSquadSelected: Boolean,
+    onSelectAllSquad: () -> Unit,
+    onSelectSessionAgent: (AgentEntity?) -> Unit,
+    onOpenModelPicker: () -> Unit,
     enabledMcpTools: List<ExternalToolEntity>,
     messages: List<AgentMessageEntity>,
     runState: OrchestrationRunState,
@@ -826,6 +980,70 @@ private fun WorkspaceChatTab(
             onOpenControlSheet = onOpenAgentControlSheet,
             onOpenPlanSheet = onOpenPlanSheet
         )
+
+        // 1b. Quick Agent & Model Switcher Strip (1-tap switch between Semua Squad, Auto, agy, opencode, and Model)
+        val currentModelShort = activeModelAgent?.modelLabel?.takeIf {
+            it.isNotBlank() && !it.contains(" ") && !it.contains("(") && !it.equals("default", ignoreCase = true)
+        } ?: "Default"
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            item(key = "chip_model_picker") {
+                FilterChip(
+                    selected = currentModelShort != "Default",
+                    onClick = onOpenModelPicker,
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Outlined.Memory,
+                            contentDescription = "Ganti Model AI",
+                            modifier = Modifier.size(15.dp)
+                        )
+                    },
+                    label = {
+                        Text(
+                            text = "Model: $currentModelShort ▾",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    modifier = Modifier.testTag("chat_quick_model_chip")
+                )
+            }
+            item(key = "chip_all_squad") {
+                FilterChip(
+                    selected = isAllSquadSelected,
+                    onClick = onSelectAllSquad,
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Outlined.Groups,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    },
+                    label = { Text("Semua Squad") },
+                    modifier = Modifier.testTag("chat_quick_all_squad_chip")
+                )
+            }
+            item(key = "chip_auto_squad") {
+                FilterChip(
+                    selected = activeSession?.selectedAgentId == null,
+                    onClick = { onSelectSessionAgent(null) },
+                    label = { Text("Auto") },
+                    modifier = Modifier.testTag("chat_quick_auto_chip")
+                )
+            }
+            items(squadAgents, key = { it.id }) { ag ->
+                val rtBadge = if (ag.runtimeId.contains("opencode", ignoreCase = true)) "opencode" else "agy"
+                FilterChip(
+                    selected = activeSession?.selectedAgentId == ag.id,
+                    onClick = { onSelectSessionAgent(ag) },
+                    label = { Text("${ag.name} · $rtBadge") },
+                    modifier = Modifier.testTag("chat_quick_agent_${ag.id}")
+                )
+            }
+        }
 
         // 2. Primary Conversation Area
         val listState = rememberLazyListState()

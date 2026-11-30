@@ -130,19 +130,40 @@ class OrchestrationEngine(
         val job = scope.launch(Dispatchers.Default) {
             var assignedPrimaryAgentId: String? = null
             try {
-                val explicitAgent = targetAgentId?.let { repository.getAgentById(it) }
+                val isAllSquadMode = targetAgentId == ALL_SQUAD_AGENT_ID
+                val explicitAgent = targetAgentId?.takeIf { it != ALL_SQUAD_AGENT_ID }?.let { repository.getAgentById(it) }
                 val team = repository.getTeamById(teamId)
                 val agents = repository.getAgentsByTeam(teamId)
 
-                // In Auto Squad mode (explicitAgent == null), if the default coordinator is currently busy
-                // executing another command, automatically pick an idle Squad member so commands run in parallel without waiting!
-                val defaultCoord = agents.firstOrNull { it.role == AgentRole.COORDINATOR.name } ?: agents.firstOrNull()
-                val autoAssignedAgent = if (explicitAgent != null) {
-                    explicitAgent
-                } else if (defaultCoord != null && defaultCoord.id in busyAgentIds && agents.size > 1) {
-                    agents.firstOrNull { it.id !in busyAgentIds } ?: defaultCoord
+                // Smart agent routing when in Auto mode (explicitAgent == null && !isAllSquadMode):
+                // 1) If user explicitly mentions an agent name or runtime ("agy" / "opencode"), route to that agent.
+                // 2) Otherwise if squad has both OpenCode and Antigravity agents, run representatives of each runtime in parallel!
+                val lowerGoal = goalText.trim().lowercase()
+                val mentionedAgent = if (explicitAgent == null && !isAllSquadMode) {
+                    agents.firstOrNull { ag ->
+                        val firstWord = ag.name.substringBefore(" ").lowercase()
+                        lowerGoal.contains(ag.name.lowercase()) ||
+                            (firstWord.length >= 3 && lowerGoal.contains("@$firstWord"))
+                    } ?: run {
+                        val asksAgy = Regex("\\b(agy|agyd|antigravity)\\b").containsMatchIn(lowerGoal)
+                        val asksOc = Regex("\\b(opencode)\\b").containsMatchIn(lowerGoal)
+                        when {
+                            asksAgy && !asksOc -> agents.firstOrNull { !it.runtimeId.contains("opencode", ignoreCase = true) }
+                            asksOc && !asksAgy -> agents.firstOrNull { it.runtimeId.contains("opencode", ignoreCase = true) }
+                            else -> null
+                        }
+                    }
                 } else {
-                    defaultCoord
+                    null
+                }
+
+                val defaultCoord = agents.firstOrNull { it.role == AgentRole.COORDINATOR.name } ?: agents.firstOrNull()
+                val autoAssignedAgent = when {
+                    explicitAgent != null -> explicitAgent
+                    mentionedAgent != null -> mentionedAgent
+                    defaultCoord != null && defaultCoord.id in busyAgentIds && agents.size > 1 ->
+                        agents.firstOrNull { it.id !in busyAgentIds } ?: defaultCoord
+                    else -> defaultCoord
                 }
 
                 val coordinator = autoAssignedAgent
@@ -151,9 +172,29 @@ class OrchestrationEngine(
                     return@launch
                 }
 
+                // Determine parallel responding agents:
+                // - explicitAgent or mentionedAgent -> single targeted agent
+                // - isAllSquadMode -> EVERY agent in the squad runs in parallel
+                // - Auto Squad (default) -> if squad has both OpenCode and Antigravity agents, run one of each runtime in parallel!
+                val parallelAiAgents: List<AgentEntity> = when {
+                    explicitAgent != null -> listOf(explicitAgent)
+                    mentionedAgent != null -> listOf(mentionedAgent)
+                    isAllSquadMode -> agents.ifEmpty { listOf(coordinator) }
+                    team?.orchestrationMode != OrchestrationMode.SEQUENTIAL.name && agents.size > 1 -> {
+                        val openCodeAgent = agents.firstOrNull { it.runtimeId.contains("opencode", ignoreCase = true) }
+                        val agyAgent = agents.firstOrNull { !it.runtimeId.contains("opencode", ignoreCase = true) }
+                        if (openCodeAgent != null && agyAgent != null) {
+                            listOf(coordinator, if (coordinator.id == openCodeAgent.id) agyAgent else openCodeAgent).distinctBy { it.id }
+                        } else {
+                            listOf(coordinator)
+                        }
+                    }
+                    else -> listOf(coordinator)
+                }
+
                 assignedPrimaryAgentId = coordinator.id
                 busyAgentIds.add(coordinator.id)
-                activeRunAgentNames[runId] = coordinator.name
+                activeRunAgentNames[runId] = parallelAiAgents.joinToString(", ") { it.name }
 
                 val activeExternalTools = repository.getEnabledSharedExternalTools()
                 val activeMcpTools = activeExternalTools.filter {
@@ -231,6 +272,7 @@ class OrchestrationEngine(
                     developer = developer ?: coordinator,
                     reviewer = reviewer,
                     tester = tester,
+                    parallelAiAgents = parallelAiAgents,
                     externalToolSlugs = activeExternalTools.map { it.slug }
                 ).toMutableList()
 
@@ -261,12 +303,12 @@ class OrchestrationEngine(
                     ?: OrchestrationMode.HYBRID
                 val activeConstraints = steeringController.getConstraintsForWorkspace(workspace.id)
 
-                val isDirectSingleAiPrompt = plannedTasks.size == 1 && (
-                    plannedTasks.first().title.startsWith("Execute AI Agent Response", ignoreCase = true) ||
-                        plannedTasks.first().title.startsWith("Run Terminal Command", ignoreCase = true)
-                    )
+                val isPureAiChatRun = plannedTasks.isNotEmpty() && plannedTasks.all {
+                    it.title.startsWith("Execute AI Agent Response", ignoreCase = true) ||
+                        it.title.startsWith("Run Terminal Command", ignoreCase = true)
+                }
 
-                if (!isDirectSingleAiPrompt) {
+                if (!isPureAiChatRun) {
                     repository.insertMessage(
                         AgentMessageEntity(
                             id = "msg_${UUID.randomUUID().toString().take(8)}",
@@ -431,52 +473,65 @@ class OrchestrationEngine(
                 val latestPlanVer = steeringController.getLatestPlanVersion(workspace.id)?.versionNumber ?: 1
                 val activeConstraintsNow = steeringController.getConstraintsForWorkspace(workspace.id)
 
-                val finalReport = if (finalTaskList.size == 1 && (
-                        finalTaskList.first().title.startsWith("Execute AI Agent Response", ignoreCase = true) ||
-                            finalTaskList.first().title.startsWith("Run Terminal Command", ignoreCase = true)
-                        )
-                ) {
-                    val onlyTask = finalTaskList.first()
-                    onlyTask.outputSummary.ifBlank {
-                        taskSummaries[onlyTask.id] ?: "Tidak ada respons dari CLI runtime."
-                    }
-                } else {
-                    buildString {
-                        val aiOutputs = finalTaskList
-                            .filter {
-                                (it.title.startsWith("Execute AI Agent Response", ignoreCase = true) ||
-                                    it.title.startsWith("Run Terminal Command", ignoreCase = true)) &&
-                                    it.outputSummary.isNotBlank()
+                val alreadyPostedPerAgentReplies = isPureAiChatRun && finalTaskList.size > 1
+                if (!alreadyPostedPerAgentReplies) {
+                    val finalReport = if (finalTaskList.size == 1 && (
+                            finalTaskList.first().title.startsWith("Execute AI Agent Response", ignoreCase = true) ||
+                                finalTaskList.first().title.startsWith("Run Terminal Command", ignoreCase = true)
+                            )
+                    ) {
+                        val onlyTask = finalTaskList.first()
+                        onlyTask.outputSummary.ifBlank {
+                            taskSummaries[onlyTask.id] ?: "Tidak ada respons dari CLI runtime."
+                        }
+                    } else {
+                        buildString {
+                            val aiOutputs = finalTaskList
+                                .filter {
+                                    (it.title.startsWith("Execute AI Agent Response", ignoreCase = true) ||
+                                        it.title.startsWith("Run Terminal Command", ignoreCase = true)) &&
+                                        it.outputSummary.isNotBlank()
+                                }
+                                .map { "[${it.assignedAgentName}]\n${it.outputSummary}" }
+                            if (aiOutputs.isNotEmpty()) {
+                                appendLine(aiOutputs.joinToString("\n\n"))
+                                appendLine()
                             }
-                            .map { "[${it.assignedAgentName}]\n${it.outputSummary}" }
-                        if (aiOutputs.isNotEmpty()) {
-                            appendLine(aiOutputs.joinToString("\n\n"))
-                            appendLine()
-                        }
-                        appendLine("Execution Summary (${workspace.name} · Plan v$latestPlanVer · ${completedTaskIds.size}/${finalTaskList.size} completed):")
-                        if (activeConstraintsNow.isNotEmpty()) {
-                            appendLine("Steering Constraints: ${activeConstraintsNow.joinToString(" | ")}")
-                        }
-                        finalTaskList.forEach { task ->
-                            val summary = taskSummaries[task.id] ?: "[${task.status}] ${task.outputSummary.ifBlank { "Not executed or superseded." }}"
-                            appendLine("• [${task.assignedAgentName}] ${task.title}: $summary")
-                        }
-                    }.trim()
-                }
+                            appendLine("Execution Summary (${workspace.name} · Plan v$latestPlanVer · ${completedTaskIds.size}/${finalTaskList.size} completed):")
+                            if (activeConstraintsNow.isNotEmpty()) {
+                                appendLine("Steering Constraints: ${activeConstraintsNow.joinToString(" | ")}")
+                            }
+                            finalTaskList.forEach { task ->
+                                val summary = taskSummaries[task.id] ?: "[${task.status}] ${task.outputSummary.ifBlank { "Not executed or superseded." }}"
+                                appendLine("• [${task.assignedAgentName}] ${task.title}: $summary")
+                            }
+                        }.trim()
+                    }
 
-                repository.insertMessage(
-                    AgentMessageEntity(
-                        id = "msg_${UUID.randomUUID().toString().take(8)}",
-                        workspaceId = workspace.id,
-                        sessionId = sessionId,
-                        senderAgentId = coordinator.id,
-                        senderLabel = coordinator.name,
-                        senderRole = coordinator.role,
-                        recipientAgentId = "USER",
-                        messageType = MessageType.FINAL_REPORT.name,
-                        content = finalReport
+                    val singleAgentHeader = if (finalTaskList.size == 1) {
+                        val rtTag = if (coordinator.runtimeId.contains("opencode", ignoreCase = true)) "OpenCode" else "Antigravity"
+                        val modelSuffix = coordinator.modelLabel
+                            .takeIf { it.isNotBlank() && !it.contains(" ") && !it.contains("(") && !it.equals("default", ignoreCase = true) }
+                            ?.let { " · $it" }.orEmpty()
+                        "${coordinator.name} ($rtTag$modelSuffix)"
+                    } else {
+                        coordinator.name
+                    }
+
+                    repository.insertMessage(
+                        AgentMessageEntity(
+                            id = "msg_${UUID.randomUUID().toString().take(8)}",
+                            workspaceId = workspace.id,
+                            sessionId = sessionId,
+                            senderAgentId = coordinator.id,
+                            senderLabel = singleAgentHeader,
+                            senderRole = coordinator.role,
+                            recipientAgentId = "USER",
+                            messageType = MessageType.FINAL_REPORT.name,
+                            content = finalReport
+                        )
                     )
-                )
+                }
             } catch (_: CancellationException) {
                 repository.insertEvent(
                     ExecutionEventEntity(
@@ -1242,7 +1297,11 @@ class OrchestrationEngine(
             allTasksById[latestTask.id] = runningTask
             repository.upsertTask(runningTask)
 
-            if ((!isDirectAiTask && !isDirectCmdTask) || allTasksById.size > 1) {
+            val allArePureAiOrCmd = allTasksById.values.all {
+                it.title.startsWith("Execute AI Agent Response", ignoreCase = true) ||
+                    it.title.startsWith("Run Terminal Command", ignoreCase = true)
+            }
+            if (!allArePureAiOrCmd) {
                 repository.insertMessage(
                     AgentMessageEntity(
                         id = "msg_${UUID.randomUUID().toString().take(8)}",
@@ -1376,7 +1435,25 @@ class OrchestrationEngine(
                 "[${finalStatus.label}] $formattedOutput"
             }
 
-            if ((!isDirectAiTask && !isDirectCmdTask) || allTasksById.size > 1) {
+            if (allArePureAiOrCmd && allTasksById.size > 1) {
+                // Multi-agent parallel chat: post each agent's clean reply immediately as its own bubble!
+                val runtimeUsed = result.structuredOutput["runtimeUsed"]?.takeIf { it.isNotBlank() }
+                val labelWithRuntime = if (runtimeUsed != null) "$agentName ($runtimeUsed)" else agentName
+                repository.insertMessage(
+                    AgentMessageEntity(
+                        id = "msg_${UUID.randomUUID().toString().take(8)}",
+                        workspaceId = workspace.id,
+                        sessionId = sessionId,
+                        taskId = latestTask.id,
+                        senderAgentId = agentId,
+                        senderLabel = labelWithRuntime,
+                        senderRole = "WORKER",
+                        recipientAgentId = "USER",
+                        messageType = MessageType.FINAL_REPORT.name,
+                        content = formattedOutput.ifBlank { "Tidak ada respons dari CLI runtime." }
+                    )
+                )
+            } else if (!allArePureAiOrCmd) {
                 repository.insertMessage(
                     AgentMessageEntity(
                         id = "msg_${UUID.randomUUID().toString().take(8)}",
@@ -1452,6 +1529,7 @@ class OrchestrationEngine(
         developer: AgentEntity,
         reviewer: AgentEntity?,
         tester: AgentEntity?,
+        parallelAiAgents: List<AgentEntity> = listOf(coordinator),
         externalToolSlugs: List<String> = emptyList()
     ): List<TaskEntity> {
         val trimmed = goalText.trim()
@@ -1517,22 +1595,24 @@ class OrchestrationEngine(
             }
         }
 
-        // 3. Primary Real AI CLI Execution Task (`agy -p` / `opencode run`) in dedicated terminal session
-        val tAiId = "tsk_${UUID.randomUUID().toString().take(6)}"
-        tasks.add(
-            TaskEntity(
-                id = tAiId,
-                workspaceId = workspace.id,
-                teamId = teamId,
-                title = "Execute AI Agent Response [${coordinator.runtimeId}]",
-                description = goalText,
-                priority = TaskPriority.HIGH.name,
-                assignedAgentId = coordinator.id,
-                assignedAgentName = coordinator.name,
-                dependencyIdsCsv = "",
-                status = TaskStatus.ASSIGNED.name
+        // 3. Primary Real AI CLI Execution Task(s) (`agyd`/`agy` & `opencode`) in dedicated parallel terminal sessions
+        val effectiveAiAgents = parallelAiAgents.distinctBy { it.id }.ifEmpty { listOf(coordinator) }
+        effectiveAiAgents.forEach { targetAg ->
+            tasks.add(
+                TaskEntity(
+                    id = "tsk_${UUID.randomUUID().toString().take(6)}",
+                    workspaceId = workspace.id,
+                    teamId = teamId,
+                    title = "Execute AI Agent Response [${targetAg.runtimeId}]",
+                    description = goalText,
+                    priority = TaskPriority.HIGH.name,
+                    assignedAgentId = targetAg.id,
+                    assignedAgentName = targetAg.name,
+                    dependencyIdsCsv = "",
+                    status = TaskStatus.ASSIGNED.name
+                )
             )
-        )
+        }
 
         if (lower.contains("list file") || lower.contains("daftar file") || lower.contains("struktur file")) {
             val tFilesId = "tsk_${UUID.randomUUID().toString().take(6)}"
@@ -1860,5 +1940,9 @@ class OrchestrationEngine(
                 content = text
             )
         )
+    }
+
+    companion object {
+        const val ALL_SQUAD_AGENT_ID = "__ALL_SQUAD__"
     }
 }

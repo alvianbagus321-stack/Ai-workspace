@@ -419,7 +419,13 @@ fun SetupOnboardingScreen(
                                                 modifier = Modifier.size(NexaIconSize.xs)
                                             )
                                             Spacer(Modifier.width(6.dp))
-                                            Text(if (copiedOnePaste) "Copied! Paste in Termux Now" else "Copy 1-Paste Full Setup")
+                                            Text(
+                                                if (copiedOnePaste) {
+                                                    "Copied! (${onePaste.length} chars · Paste in Termux)"
+                                                } else {
+                                                    "Copy 1-Paste Setup (${onePaste.length} chars · Gboard Safe)"
+                                                }
+                                            )
                                         }
 
                                         Row(

@@ -127,6 +127,8 @@ fun NexaAppRoot(viewModel: NexaViewModel) {
     val pendingAttachments by viewModel.pendingAttachments.collectAsStateWithLifecycle()
     val recentAttachments by viewModel.recentAttachments.collectAsStateWithLifecycle()
     val attachmentError by viewModel.attachmentError.collectAsStateWithLifecycle()
+    val discoveredOpenCodeModels by viewModel.discoveredOpenCodeModels.collectAsStateWithLifecycle()
+    val isScanningModels by viewModel.isScanningModels.collectAsStateWithLifecycle()
 
     var currentDestination by remember { mutableStateOf(NexaDestination.HOME) }
     var openWorkspaceId by remember { mutableStateOf<String?>(null) }
@@ -352,6 +354,15 @@ fun NexaAppRoot(viewModel: NexaViewModel) {
                                             viewModel.selectAgentForSession(activeSession, selectedAgent)
                                         }
                                     },
+                                    onSelectAllSquad = {
+                                        if (activeSession != null) {
+                                            viewModel.selectAllSquadForSession(activeSession)
+                                        }
+                                    },
+                                    discoveredOpenCodeModels = discoveredOpenCodeModels,
+                                    isScanningModels = isScanningModels,
+                                    onUpdateAgentModel = viewModel::updateAgentModel,
+                                    onScanAvailableModels = viewModel::scanAvailableCliModels,
                                     onInstallMcpTemplate = { tpl, apiToken ->
                                         viewModel.installMcpTemplate(activeWorkspace, tpl, apiToken)
                                     },
@@ -508,6 +519,10 @@ fun NexaAppRoot(viewModel: NexaViewModel) {
                                             onRemoveAgent = viewModel::removeAgent,
                                             onUpdateTeamMode = viewModel::updateTeamMode,
                                             onUpdateAgentRuntime = viewModel::updateAgentRuntime,
+                                            discoveredOpenCodeModels = discoveredOpenCodeModels,
+                                            isScanningModels = isScanningModels,
+                                            onUpdateAgentModel = viewModel::updateAgentModel,
+                                            onScanAvailableModels = viewModel::scanAvailableCliModels,
                                             onDownloadSkillFromUrl = viewModel::downloadSkillFromUrl,
                                             onCreateCustomSkill = viewModel::createCustomSkill,
                                             onToggleSkillEnabled = viewModel::toggleSkillEnabled,

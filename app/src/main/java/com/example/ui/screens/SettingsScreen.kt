@@ -583,7 +583,13 @@ fun SettingsScreen(
                     ) {
                         Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(NexaIconSize.xs))
                         Spacer(Modifier.width(NexaSpacing.xsPlus))
-                        Text(if (copiedOnePaste) "Copied! Paste in Termux" else "Copy 1-Paste Full Setup")
+                        Text(
+                            if (copiedOnePaste) {
+                                "Copied! (${onePasteInstaller.length} chars · Paste in Termux)"
+                            } else {
+                                "Copy 1-Paste Setup (${onePasteInstaller.length} chars · Gboard Safe)"
+                            }
+                        )
                     }
 
                     Row(

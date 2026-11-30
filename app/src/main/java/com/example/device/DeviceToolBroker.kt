@@ -340,13 +340,22 @@ class DeviceToolBroker(
                         "rt_antigravity_termux" -> "termux"
                         else -> "auto"
                     }
+                    val rawModelCandidate = request.arguments["model"]?.trim().orEmpty()
+                        .ifBlank { agentEntity?.modelLabel?.trim().orEmpty() }
+                    val configuredModel = rawModelCandidate.takeIf { candidate ->
+                        candidate.isNotBlank() &&
+                            !candidate.contains(" ") &&
+                            !candidate.contains("(") &&
+                            !candidate.equals("default", ignoreCase = true) &&
+                            !candidate.equals("auto", ignoreCase = true)
+                    }.orEmpty()
                     val chosenRuntime = when {
                         isOpenCode -> "opencode (debian)"
                         agyMode == "agyd" -> "agyd"
                         agyMode == "debian" -> "agy (debian)"
                         agyMode == "termux" -> "agy (termux)"
                         else -> "agyd / agy"
-                    }
+                    } + if (configuredModel.isNotBlank()) " · $configuredModel" else ""
 
                     val ansiRegex = Regex("\u001B\\[[;?0-9]*[a-zA-Z]")
                     val cleanAgentSlug = request.agentId.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').take(12).ifBlank { "agent" }
@@ -357,6 +366,7 @@ class DeviceToolBroker(
                         """
                         PROMPT="${'$'}1"
                         TARGET_DIR="${'$'}2"
+                        MODEL="${'$'}4"
                         if ! command -v proot-distro >/dev/null 2>&1; then
                           echo "proot-distro tidak ditemukan di Termux. OpenCode wajib dijalankan di dalam distro debian." >&2
                           exit 127
@@ -364,6 +374,7 @@ class DeviceToolBroker(
                         proot-distro login debian --shared-tmp -- bash -lc '
                           PROMPT="${'$'}1"
                           TARGET_DIR="${'$'}2"
+                          MODEL="${'$'}3"
                           [ -f /root/.bashrc ] && . /root/.bashrc >/dev/null 2>&1 || true
                           [ -f /root/.profile ] && . /root/.profile >/dev/null 2>&1 || true
                           if [ -n "${'$'}TARGET_DIR" ] && [ -d "${'$'}TARGET_DIR" ]; then
@@ -373,14 +384,23 @@ class DeviceToolBroker(
                           for EXTRA_D in /root/.nvm/versions/node/*/bin /home/*/.opencode/bin /home/*/.local/bin /home/*/.bun/bin; do
                             [ -d "${'$'}EXTRA_D" ] && PATH="${'$'}EXTRA_D:${'$'}PATH"
                           done
-                          opencode run "${'$'}PROMPT" </dev/null
-                          RC=${'$'}?
-                          if [ ${'$'}RC -ne 0 ]; then
-                            opencode -p "${'$'}PROMPT" </dev/null
+                          if [ -n "${'$'}MODEL" ]; then
+                            opencode run -m "${'$'}MODEL" "${'$'}PROMPT" </dev/null
                             RC=${'$'}?
+                            if [ ${'$'}RC -ne 0 ]; then
+                              opencode -m "${'$'}MODEL" -p "${'$'}PROMPT" </dev/null
+                              RC=${'$'}?
+                            fi
+                          else
+                            opencode run "${'$'}PROMPT" </dev/null
+                            RC=${'$'}?
+                            if [ ${'$'}RC -ne 0 ]; then
+                              opencode -p "${'$'}PROMPT" </dev/null
+                              RC=${'$'}?
+                            fi
                           fi
                           exit ${'$'}RC
-                        ' nexa-opencode "${'$'}PROMPT" "${'$'}TARGET_DIR"
+                        ' nexa-opencode "${'$'}PROMPT" "${'$'}TARGET_DIR" "${'$'}MODEL"
                         exit ${'$'}?
                         """.trimIndent()
                     } else {
@@ -389,6 +409,7 @@ class DeviceToolBroker(
                         PROMPT="${'$'}1"
                         TARGET_DIR="${'$'}2"
                         MODE="${'$'}3"
+                        MODEL="${'$'}4"
                         if [ -n "${'$'}TARGET_DIR" ] && [ -d "${'$'}TARGET_DIR" ]; then
                           cd "${'$'}TARGET_DIR" 2>/dev/null || true
                         fi
@@ -404,15 +425,30 @@ class DeviceToolBroker(
                           fi
                           [ -n "${'$'}AGYD_BIN" ] || return 127
                           if grep -qE '\${'$'}@|\${'$'}\*|\${'$'}1' "${'$'}AGYD_BIN" 2>/dev/null; then
-                            OUT=$("${'$'}AGYD_BIN" -p "${'$'}PROMPT" </dev/null 2>&1)
-                            RC=${'$'}?
+                            if [ -n "${'$'}MODEL" ]; then
+                              OUT=$("${'$'}AGYD_BIN" -m "${'$'}MODEL" -p "${'$'}PROMPT" </dev/null 2>&1)
+                              RC=${'$'}?
+                            else
+                              OUT=$("${'$'}AGYD_BIN" -p "${'$'}PROMPT" </dev/null 2>&1)
+                              RC=${'$'}?
+                            fi
                           elif grep -q 'proot-distro' "${'$'}AGYD_BIN" 2>/dev/null && grep -q 'agy' "${'$'}AGYD_BIN" 2>/dev/null; then
                             MOD_SCRIPT=$(sed 's/\bagy\b/agy "\\${'$'}@"/' "${'$'}AGYD_BIN" 2>/dev/null)
-                            OUT=$(sh -c "${'$'}MOD_SCRIPT" nexa-agyd -p "${'$'}PROMPT" </dev/null 2>&1)
-                            RC=${'$'}?
+                            if [ -n "${'$'}MODEL" ]; then
+                              OUT=$(sh -c "${'$'}MOD_SCRIPT" nexa-agyd -m "${'$'}MODEL" -p "${'$'}PROMPT" </dev/null 2>&1)
+                              RC=${'$'}?
+                            else
+                              OUT=$(sh -c "${'$'}MOD_SCRIPT" nexa-agyd -p "${'$'}PROMPT" </dev/null 2>&1)
+                              RC=${'$'}?
+                            fi
                           else
-                            OUT=$("${'$'}AGYD_BIN" -p "${'$'}PROMPT" </dev/null 2>&1)
-                            RC=${'$'}?
+                            if [ -n "${'$'}MODEL" ]; then
+                              OUT=$("${'$'}AGYD_BIN" -m "${'$'}MODEL" -p "${'$'}PROMPT" </dev/null 2>&1)
+                              RC=${'$'}?
+                            else
+                              OUT=$("${'$'}AGYD_BIN" -p "${'$'}PROMPT" </dev/null 2>&1)
+                              RC=${'$'}?
+                            fi
                           fi
                           if printf "%s" "${'$'}OUT" | grep -q "agy-termux"; then
                             return 1
@@ -427,15 +463,24 @@ class DeviceToolBroker(
                           proot-distro login debian --shared-tmp -- bash -lc '
                             PROMPT="${'$'}1"
                             TARGET_DIR="${'$'}2"
+                            MODEL="${'$'}3"
                             [ -f /root/.bashrc ] && . /root/.bashrc >/dev/null 2>&1 || true
                             [ -f /root/.profile ] && . /root/.profile >/dev/null 2>&1 || true
                             if [ -n "${'$'}TARGET_DIR" ] && [ -d "${'$'}TARGET_DIR" ]; then
                               cd "${'$'}TARGET_DIR" 2>/dev/null || true
                             fi
-                            export PATH="/root/.antigravity/bin:/root/.agy/bin:/root/.local/bin:/root/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                            CLEAN_PATH="/root/.antigravity/bin:/root/.agy/bin:/root/.local/bin:/root/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                            for EXTRA_D in /root/.nvm/versions/node/*/bin /root/.bun/bin /root/.npm-global/bin; do
+                              [ -d "${'$'}EXTRA_D" ] && CLEAN_PATH="${'$'}EXTRA_D:${'$'}CLEAN_PATH"
+                            done
+                            export PATH="${'$'}CLEAN_PATH"
                             command -v agy >/dev/null 2>&1 || exit 127
-                            agy -p "${'$'}PROMPT" </dev/null
-                          ' nexa-agy-debian "${'$'}PROMPT" "${'$'}TARGET_DIR"
+                            if [ -n "${'$'}MODEL" ]; then
+                              agy -m "${'$'}MODEL" -p "${'$'}PROMPT" </dev/null
+                            else
+                              agy -p "${'$'}PROMPT" </dev/null
+                            fi
+                          ' nexa-agy-debian "${'$'}PROMPT" "${'$'}TARGET_DIR" "${'$'}MODEL"
                           return ${'$'}?
                         }
 
@@ -444,7 +489,11 @@ class DeviceToolBroker(
                           HOST_AGY=$(command -v agy 2>/dev/null || true)
                           [ -n "${'$'}HOST_AGY" ] || return 127
                           unset PROOT_TMP_DIR PROOT_ROOTFS PROOT_L2S_DIR
-                          "${'$'}HOST_AGY" -p "${'$'}PROMPT" </dev/null
+                          if [ -n "${'$'}MODEL" ]; then
+                            "${'$'}HOST_AGY" -m "${'$'}MODEL" -p "${'$'}PROMPT" </dev/null
+                          else
+                            "${'$'}HOST_AGY" -p "${'$'}PROMPT" </dev/null
+                          fi
                           return ${'$'}?
                         }
 
@@ -475,7 +524,7 @@ class DeviceToolBroker(
 
                     val lastExec = termuxBridgeClient.executeCommand(
                         port = bridgePort,
-                        args = listOf("sh", "-c", runnerScript, "nexa-ai", contextualPrompt, workspaceRootPath, agyMode),
+                        args = listOf("sh", "-c", runnerScript, "nexa-ai", contextualPrompt, workspaceRootPath, agyMode, configuredModel),
                         workingDir = workspaceRootPath,
                         timeoutSec = 100,
                         linuxMode = linuxMode,

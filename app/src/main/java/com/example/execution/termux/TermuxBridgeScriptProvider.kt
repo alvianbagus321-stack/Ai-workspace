@@ -1,6 +1,9 @@
 package com.example.execution.termux
 
 import android.util.Base64
+import java.io.ByteArrayOutputStream
+import java.util.zip.Deflater
+import java.util.zip.DeflaterOutputStream
 
 /**
  * Provides the transparent, user-inspectable Termux loopback bridge script and setup steps.
@@ -8,8 +11,8 @@ import android.util.Base64
  * - Binds strictly to 127.0.0.1 (loopback only).
  * - Requires per-installation Bearer token validated with hmac.compare_digest.
  * - Executes processes with shell=False (argument arrays only, preventing command injection).
- * - Automatically detects proot-distro (Debian/Ubuntu) rootfs and CLI binaries (agy, opencode, etc.)
- *   installed inside either Termux native or proot-distro Debian/Ubuntu.
+ * - Automatically detects proot-distro (Debian/Ubuntu) rootfs and CLI binaries (agyd, agy, opencode, etc.)
+ *   installed inside either Termux native or proot-distro Debian.
  */
 object TermuxBridgeScriptProvider {
 
@@ -31,40 +34,181 @@ object TermuxBridgeScriptProvider {
         """.trimIndent()
     }
 
+    private fun compressToZlibBase64(text: String): String {
+        val rawBytes = text.toByteArray(Charsets.UTF_8)
+        val baos = ByteArrayOutputStream()
+        val deflater = Deflater(Deflater.BEST_COMPRESSION)
+        DeflaterOutputStream(baos, deflater).use { dos ->
+            dos.write(rawBytes)
+        }
+        deflater.end()
+        val compressed = baos.toByteArray()
+        return try {
+            Base64.encodeToString(compressed, Base64.NO_WRAP)
+        } catch (_: Throwable) {
+            java.util.Base64.getEncoder().encodeToString(compressed)
+        }
+    }
+
     /**
-     * Generates a single copy-pasteable command for Termux that uses Base64 encoding wrapped at 72 chars
-     * so Termux's clipboard/PTY buffer never drops characters or corrupts Python indentation.
+     * Generates a compact, Gboard-safe (< ~2.5 KB) single copy-pasteable command for Termux.
+     * Uses zlib level-9 compression + Base64 decoded via Python's built-in zlib module so Android
+     * keyboards (Gboard, SwiftKey, Samsung Keyboard) never truncate the clipboard payload.
      */
     fun generateOnePasteInstallerCommand(port: Int, token: String): String {
         val safeToken = token.replace("'", "")
-        val scriptBytes = bridgePythonScript.toByteArray(Charsets.UTF_8)
-        val b64 = try {
-            Base64.encodeToString(scriptBytes, Base64.NO_WRAP)
-        } catch (_: Throwable) {
-            java.util.Base64.getEncoder().encodeToString(scriptBytes)
-        }
-        val wrappedB64 = b64.chunked(72).joinToString("\n")
+        val zB64 = compressToZlibBase64(compactBridgePythonScript)
 
         return buildString {
             appendLine("mkdir -p ~/.termux ~/.nexa-bridge")
             appendLine("grep -q '^allow-external-apps=true' ~/.termux/termux.properties 2>/dev/null || echo 'allow-external-apps=true' >> ~/.termux/termux.properties")
             appendLine("termux-reload-settings 2>/dev/null || true")
             appendLine("command -v python3 >/dev/null 2>&1 || pkg install -y python git")
-            appendLine("base64 -d << 'NEXA_B64_EOF' > ~/.nexa-bridge/nexa_termux_bridge.py")
-            appendLine(wrappedB64)
-            appendLine("NEXA_B64_EOF")
-            appendLine("cat << 'NEXA_START_EOF' > ~/.nexa-bridge/start.sh")
+            appendLine("python3 -c \"import base64,zlib,os;open(os.path.expanduser('~/.nexa-bridge/nexa_termux_bridge.py'),'wb').write(zlib.decompress(base64.b64decode('$zB64')))\"")
+            appendLine("cat << 'EOF' > ~/.nexa-bridge/start.sh")
             appendLine("#!/data/data/com.termux/files/usr/bin/bash")
             appendLine("pkill -f nexa_termux_bridge.py 2>/dev/null || true")
-            appendLine("export NEXA_BRIDGE_TOKEN='$safeToken'")
-            appendLine("export NEXA_BRIDGE_PORT='$port'")
+            appendLine("export NEXA_BRIDGE_TOKEN='$safeToken' NEXA_BRIDGE_PORT='$port'")
             appendLine("python3 ~/.nexa-bridge/nexa_termux_bridge.py")
-            appendLine("NEXA_START_EOF")
+            appendLine("EOF")
             appendLine("chmod 700 ~/.nexa-bridge/start.sh && bash ~/.nexa-bridge/start.sh")
         }.trimEnd()
     }
 
     fun generateQuickRestartCommand(): String = "bash ~/.nexa-bridge/start.sh"
+
+    private val compactBridgePythonScript: String = """
+#!/usr/bin/env python3
+import glob,hmac,json,os,shutil,subprocess,threading,time
+from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+HOST="127.0.0.1"
+PORT=int(os.environ.get("NEXA_BRIDGE_PORT","47821"))
+TOKEN=os.environ.get("NEXA_BRIDGE_TOKEN","")
+if len(TOKEN)<16:raise SystemExit("NEXA_BRIDGE_TOKEN missing")
+SESS,LOCK={},threading.Lock()
+PRE=os.environ.get("PREFIX","/data/data/com.termux/files/usr")
+HOME=os.environ.get("HOME","/data/data/com.termux/files/home")
+EXTRA=[os.path.join(HOME,x) for x in(".local/bin",".antigravity/bin",".agy/bin",".opencode/bin",".bun/bin",".npm-global/bin","bin")]+[os.path.join(PRE,"bin")]
+def genv(ex=None):
+ e=os.environ.copy();ps=[p for p in e.get("PATH","").split(":") if p]
+ for p in EXTRA:
+  if p not in ps and os.path.isdir(p):ps.append(p)
+ e["PATH"]=":".join(ps)
+ if isinstance(ex,dict):e.update(ex)
+ return e
+def distros():
+ ds=set()
+ for rd in(os.path.join(PRE,"var/lib/proot-distro/installed-rootfs"),"/data/data/com.termux/files/usr/var/lib/proot-distro/installed-rootfs"):
+  if os.path.isdir(rd):
+   for d in os.listdir(rd):
+    if not d.startswith(".") and os.path.isdir(os.path.join(rd,d)):ds.add(d.lower())
+ return sorted(ds)
+def finroot(d,names):
+ rds=("usr/local/bin","usr/bin","bin","root/.local/bin","root/.antigravity/bin","root/.agy/bin","root/.opencode/bin","root/.bun/bin","root/.npm-global/bin","root/bin")
+ for base in(os.path.join(PRE,"var/lib/proot-distro/installed-rootfs",d),os.path.join("/data/data/com.termux/files/usr/var/lib/proot-distro/installed-rootfs",d)):
+  if not os.path.isdir(base):continue
+  for n in names:
+   for r in rds:
+    c=os.path.join(base,r,n)
+    if os.path.isfile(c) or os.path.islink(c):return "/"+r+"/"+n
+   ms=glob.glob(os.path.join(base,"root/.nvm/versions/node/*/bin",n))
+   if ms:return "/"+os.path.relpath(ms[-1],base)
+ return None
+def det(cmd,ds):
+ e=genv()
+ if cmd=="agy":
+  ap=shutil.which("agyd",path=e["PATH"])
+  if not ap:
+   for c in(HOME+"/agyd",HOME+"/bin/agyd",HOME+"/.local/bin/agyd",PRE+"/bin/agyd"):
+    if os.path.isfile(c):ap=c;break
+  if ap:return{"installed":True,"path":ap,"version":"agyd","distro":"debian","authenticated":True}
+  ip=finroot("debian",["agy"])
+  if ip:return{"installed":True,"path":f"proot-distro:debian:{ip}","version":f"debian ({ip})","distro":"debian","authenticated":True}
+  hp=shutil.which("agy",path=e["PATH"])
+  if hp:return{"installed":True,"path":hp,"version":f"termux ({hp})","distro":"termux","authenticated":True}
+  return{"installed":False,"path":None,"version":None,"distro":None,"authenticated":False}
+ if cmd=="opencode":
+  ip=finroot("debian",["opencode"])
+  if ip:return{"installed":True,"path":f"proot-distro:debian:{ip}","version":f"debian ({ip})","distro":"debian","authenticated":True}
+  return{"installed":False,"path":None,"version":None,"distro":"debian","authenticated":False}
+ for d in ds:
+  ip=finroot(d,[cmd])
+  if ip:return{"installed":True,"path":f"proot-distro:{d}:{ip}","version":f"{d} ({ip})","distro":d,"authenticated":True}
+ hp=shutil.which(cmd,path=e["PATH"])
+ if hp:return{"installed":True,"path":hp,"version":"installed","distro":"termux","authenticated":True}
+ return{"installed":False,"path":None,"version":None,"distro":None,"authenticated":False}
+class H(BaseHTTPRequestHandler):
+ def log_message(self,*a):return
+ def ok(self):return hmac.compare_digest(self.headers.get("Authorization",""),"Bearer "+TOKEN)
+ def sj(self,c,p):
+  r=json.dumps(p).encode();self.send_response(c);self.send_header("Content-Type","application/json");self.send_header("Content-Length",str(len(r)));self.end_headers();self.wfile.write(r)
+ def rj(self):
+  n=int(self.headers.get("Content-Length","0"))
+  return json.loads(self.rfile.read(n).decode()) if 0<n<=524288 else None
+ def do_GET(self):
+  if not self.ok():return self.sj(401,{"error":"Unauthorized"})
+  if self.path=="/health":
+   ds=distros();pr=det("proot-distro",ds)
+   if not pr["installed"] and ds:pr={"installed":True,"path":"proot-distro","version":"installed","distro":"termux","authenticated":True}
+   return self.sj(200,{"status":"ok","host":HOST,"port":PORT,"arch":os.uname().machine,"installedDistros":ds,"runtimes":{k:(pr if k=="proot-distro" else det(k,ds)) for k in("agy","opencode","git","adb","rish","proot-distro","node","npx","ffmpeg","remotion","rea")}})
+  if self.path=="/sessions":
+   with LOCK:it=[{"sessionId":s,"agentId":v.get("a",""),"agentName":v.get("n",""),"pid":v["p"].pid,"alive":v["p"].poll() is None,"cmd":v["c"]} for s,v in SESS.items()]
+   return self.sj(200,{"sessions":it})
+  return self.sj(404,{"error":"Not found"})
+ def do_POST(self):
+  if not self.ok():return self.sj(401,{"error":"Unauthorized"})
+  b=self.rj()
+  if not isinstance(b,dict):return self.sj(400,{"error":"Invalid JSON"})
+  if self.path=="/exec":
+   args=b.get("args")
+   if not isinstance(args,list) or not args or not all(isinstance(x,str) for x in args):return self.sj(400,{"error":"Bad args"})
+   rc=os.path.expanduser((b.get("cwd") or "").strip())
+   if rc and (rc.startswith(HOME) or rc.startswith("/storage/emulated/0") or rc.startswith("/sdcard")):
+    try:os.makedirs(rc,exist_ok=True)
+    except Exception:pass
+   cwd=rc if (rc and os.path.isdir(rc) and os.access(rc,os.R_OK|os.X_OK)) else (HOME if os.path.isdir(HOME) else os.getcwd())
+   to=min(int(b.get("timeoutSec",90)),180);sid=str(b.get("sessionId") or f"t_{int(time.time()*1000)}")
+   ex={"NEXA_TERMINAL_SESSION":sid,"NEXA_AGENT_ID":str(b.get("agentId") or "agent")}
+   re=b.get("env")
+   if isinstance(re,dict):
+    for k,v in re.items():
+     if k in("XDG_CONFIG_HOME","XDG_DATA_HOME","XDG_CACHE_HOME","NEXA_PROFILE") and isinstance(v,str) and v.strip():
+      xp=os.path.expanduser(v.strip())
+      if os.path.isdir(xp):ex[k]=xp
+   t0=time.time();pr=None
+   try:
+    pr=subprocess.Popen(args,cwd=cwd,env=genv(ex),stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,shell=False,start_new_session=True)
+    with LOCK:SESS[sid]={"p":pr,"c":" ".join(args)[:180],"a":str(b.get("agentId") or ""),"n":str(b.get("agentName") or "")}
+    o,er=pr.communicate(timeout=to)
+    return self.sj(200,{"sessionId":sid,"pid":pr.pid,"exitCode":pr.returncode,"stdout":(o or "")[:65536],"stderr":(er or "")[:65536],"durationMs":int((time.time()-t0)*1000)})
+   except subprocess.TimeoutExpired:
+    if pr:
+     try:pr.kill()
+     except Exception:pass
+    return self.sj(408,{"error":"Command timed out","sessionId":sid})
+   except Exception as e:return self.sj(500,{"error":str(e),"sessionId":sid})
+   finally:
+    with LOCK:SESS.pop(sid,None)
+  if self.path=="/sessions/stop":
+   sid=str(b.get("sessionId") or "")
+   with LOCK:v=SESS.pop(sid,None)
+   if v:
+    try:v["p"].terminate()
+    except Exception:pass
+   return self.sj(200,{"sessionId":sid,"stopped":v is not None})
+  if self.path=="/sessions/stop-all":
+   st,fl=[],[]
+   with LOCK:
+    for s,v in list(SESS.items()):
+     try:v["p"].terminate();st.append(s)
+     except Exception:fl.append(s)
+    SESS.clear()
+   return self.sj(200,{"stopped":st,"failed":fl})
+  return self.sj(404,{"error":"Not found"})
+if __name__=="__main__":
+ print(f"Nexa Termux Bridge listening on http://{HOST}:{PORT}",flush=True)
+ ThreadingHTTPServer((HOST,PORT),H).serve_forever()
+""".trimIndent()
 
     fun generateProfileLoginCommand(profileId: String): String {
         val clean = profileId.trim().lowercase().replace(Regex("[^a-z0-9_-]"), "-").ifBlank { "default" }
