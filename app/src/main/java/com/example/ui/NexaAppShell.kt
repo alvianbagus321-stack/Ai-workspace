@@ -412,6 +412,9 @@ fun NexaAppRoot(viewModel: NexaViewModel) {
                                     onRequestDeleteFile = { path -> viewModel.requestFileDeleteViaToolBroker(activeWorkspace, path) },
                                     onCreateFile = { name, body -> viewModel.createNewWorkspaceFile(activeWorkspace, name, body) },
                                     onRunConsoleCommand = { cmd -> viewModel.runConsoleCommand(activeWorkspace, cmd) },
+                                    onUpdateWorkspaceDirectory = { newPath, uri ->
+                                        viewModel.updateWorkspaceDirectory(activeWorkspace, newPath, uri)
+                                    },
                                     contentPadding = PaddingValues(top = 4.dp, bottom = NexaSpacing.md)
                                 )
                             } else {
@@ -477,6 +480,7 @@ fun NexaAppRoot(viewModel: NexaViewModel) {
                                             teams = teams,
                                             onOpenWorkspace = { id -> openWorkspaceId = id },
                                             onCreateWorkspace = viewModel::createWorkspace,
+                                            onUpdateWorkspaceDirectory = viewModel::updateWorkspaceDirectory,
                                             onImportSafFolder = viewModel::importSafFolderIntoWorkspace,
                                             onArchiveWorkspace = viewModel::archiveWorkspace,
                                             onDeleteWorkspace = { ws ->
@@ -503,6 +507,7 @@ fun NexaAppRoot(viewModel: NexaViewModel) {
                                             onAddAgent = viewModel::addAgentToTeam,
                                             onRemoveAgent = viewModel::removeAgent,
                                             onUpdateTeamMode = viewModel::updateTeamMode,
+                                            onUpdateAgentRuntime = viewModel::updateAgentRuntime,
                                             onDownloadSkillFromUrl = viewModel::downloadSkillFromUrl,
                                             onCreateCustomSkill = viewModel::createCustomSkill,
                                             onToggleSkillEnabled = viewModel::toggleSkillEnabled,

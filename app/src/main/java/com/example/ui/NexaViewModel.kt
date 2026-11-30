@@ -349,15 +349,22 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
 
             // Update persisted runtime records honestly from live probe
             val agyDiag = antigravityAdapter.evaluateFromBridge(health)
-            repository.getRuntimeById(antigravityAdapter.runtimeId)?.let { existing ->
-                repository.upsertRuntime(
-                    existing.copy(
-                        installed = agyDiag.installed,
-                        detectedVersion = agyDiag.version,
-                        authState = agyDiag.authState.name,
-                        statusNote = agyDiag.statusNote
+            listOf(
+                "rt_antigravity_cli",
+                "rt_antigravity_agyd",
+                "rt_antigravity_debian",
+                "rt_antigravity_termux"
+            ).forEach { rtId ->
+                repository.getRuntimeById(rtId)?.let { existing ->
+                    repository.upsertRuntime(
+                        existing.copy(
+                            installed = agyDiag.installed,
+                            detectedVersion = agyDiag.version,
+                            authState = agyDiag.authState.name,
+                            statusNote = agyDiag.statusNote
+                        )
                     )
-                )
+                }
             }
             val ocDiag = openCodeAdapter.evaluateFromBridge(health)
             repository.getRuntimeById(openCodeAdapter.runtimeId)?.let { existing ->
@@ -388,22 +395,129 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    fun createWorkspace(name: String, instructions: String, teamId: String?) {
+    fun resolveSafTreeUriToPath(treeUri: Uri): String? {
+        val rawSeg = Uri.decode(treeUri.lastPathSegment ?: return null)
+        val authority = treeUri.authority.orEmpty()
+        return when {
+            authority.contains("com.termux.documents", ignoreCase = true) -> {
+                when {
+                    rawSeg.startsWith("/data/data/com.termux") -> rawSeg
+                    rawSeg.startsWith("home:") -> "/data/data/com.termux/files/home/" + rawSeg.removePrefix("home:").trimStart('/')
+                    else -> "/data/data/com.termux/files/home/" + rawSeg.trimStart('/')
+                }
+            }
+            rawSeg.startsWith("primary:") -> {
+                val rel = rawSeg.removePrefix("primary:").trimStart('/')
+                if (rel.isBlank()) "/storage/emulated/0" else "/storage/emulated/0/$rel"
+            }
+            rawSeg.startsWith("raw:") -> rawSeg.removePrefix("raw:")
+            rawSeg.startsWith("/storage/") || rawSeg.startsWith("/data/data/com.termux") -> rawSeg
+            rawSeg.contains(":") -> {
+                val vol = rawSeg.substringBefore(":")
+                val rel = rawSeg.substringAfter(":").trimStart('/')
+                if (vol.equals("home", ignoreCase = true)) {
+                    "/storage/emulated/0/Documents/$rel".trimEnd('/')
+                } else {
+                    "/storage/$vol/$rel".trimEnd('/')
+                }
+            }
+            else -> null
+        }
+    }
+
+    private suspend fun ensureDirectoryViaBridgeIfNeeded(path: String) {
+        if (path.startsWith("/data/data/com.termux") || path.startsWith("/storage/") || path.startsWith("/root")) {
+            val port = settings.value.bridgePort
+            if (_bridgeHealth.value.connected) {
+                runCatching {
+                    termuxBridgeClient.executeCommand(
+                        port = port,
+                        args = listOf("mkdir", "-p", path),
+                        workingDir = "",
+                        timeoutSec = 10,
+                        agentId = "system",
+                        agentName = "Workspace Directory Manager"
+                    )
+                }
+            }
+        }
+    }
+
+    fun createWorkspace(
+        name: String,
+        instructions: String,
+        teamId: String?,
+        customRootPath: String? = null,
+        safTreeUri: Uri? = null
+    ) {
         if (name.isBlank()) return
         viewModelScope.launch {
-            val created = repository.createWorkspace(name, instructions, teamId)
-            _toastBanner.value = "Created workspace '${created.name}'."
+            val resolvedPath = customRootPath?.trim()?.takeIf { it.isNotBlank() }
+                ?: safTreeUri?.let { resolveSafTreeUriToPath(it) }
+            val created = repository.createWorkspace(
+                name = name,
+                instructions = instructions,
+                defaultTeamId = teamId,
+                safTreeUri = safTreeUri?.toString(),
+                customRootPath = resolvedPath
+            )
+            ensureDirectoryViaBridgeIfNeeded(created.rootPath)
+            if (safTreeUri != null) {
+                runCatching {
+                    workspaceFileManager.importFromSafTree(safTreeUri, created.rootPath)
+                }
+            }
+            _toastBanner.value = "Created project '${created.name}' at ${created.rootPath}."
+        }
+    }
+
+    fun updateWorkspaceDirectory(
+        workspace: WorkspaceEntity,
+        newRootPath: String,
+        safTreeUri: Uri? = null
+    ) {
+        viewModelScope.launch {
+            val resolvedPath = newRootPath.trim().ifBlank {
+                safTreeUri?.let { resolveSafTreeUriToPath(it) } ?: workspace.rootPath
+            }
+            val updated = repository.updateWorkspaceDirectory(
+                workspace = workspace,
+                newRootPath = resolvedPath,
+                safTreeUri = safTreeUri?.toString() ?: workspace.safTreeUri
+            )
+            ensureDirectoryViaBridgeIfNeeded(updated.rootPath)
+            if (safTreeUri != null && updated.rootPath.startsWith(workspacesRoot.canonicalPath)) {
+                runCatching {
+                    workspaceFileManager.importFromSafTree(safTreeUri, updated.rootPath)
+                }
+            }
+            refreshWorkspaceFiles(updated.rootPath)
+            _toastBanner.value = "Direktori project '${updated.name}' diubah ke ${updated.rootPath}."
         }
     }
 
     fun importSafFolderIntoWorkspace(workspace: WorkspaceEntity, treeUri: Uri) {
         viewModelScope.launch {
-            val res = workspaceFileManager.importFromSafTree(treeUri, workspace.rootPath)
+            val resolvedDirectPath = resolveSafTreeUriToPath(treeUri)
+            val targetWorkspace = if (!resolvedDirectPath.isNullOrBlank()) {
+                repository.updateWorkspaceDirectory(
+                    workspace = workspace,
+                    newRootPath = resolvedDirectPath,
+                    safTreeUri = treeUri.toString()
+                )
+            } else {
+                workspace
+            }
+            ensureDirectoryViaBridgeIfNeeded(targetWorkspace.rootPath)
+            val res = workspaceFileManager.importFromSafTree(treeUri, targetWorkspace.rootPath)
             if (res.isSuccess) {
                 val count = res.getOrDefault(0)
-                repository.updateWorkspace(workspace.copy(safTreeUri = treeUri.toString()))
-                refreshWorkspaceFiles(workspace.rootPath)
-                _toastBanner.value = "Imported $count file(s) from SAF folder into '${workspace.name}'."
+                repository.updateWorkspace(targetWorkspace.copy(safTreeUri = treeUri.toString()))
+                refreshWorkspaceFiles(targetWorkspace.rootPath)
+                _toastBanner.value = "Direktori project diset ke ${targetWorkspace.rootPath} ($count file disinkronkan)."
+            } else if (!resolvedDirectPath.isNullOrBlank()) {
+                refreshWorkspaceFiles(targetWorkspace.rootPath)
+                _toastBanner.value = "Direktori project '${targetWorkspace.name}' diset ke ${targetWorkspace.rootPath}."
             } else {
                 _toastBanner.value = "SAF import failed: ${res.exceptionOrNull()?.message}"
             }
@@ -1072,6 +1186,26 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             _toastBanner.value = "Added ${role.label} '$name' to team."
+        }
+    }
+
+    fun updateAgentRuntime(agent: AgentEntity, newRuntimeId: String) {
+        viewModelScope.launch {
+            val newModelLabel = when (newRuntimeId) {
+                "rt_opencode" -> "OpenCode (Distro Debian)"
+                "rt_antigravity_agyd" -> "Antigravity (agyd)"
+                "rt_antigravity_debian" -> "Antigravity (agy Debian)"
+                "rt_antigravity_termux" -> "Antigravity (agy Termux)"
+                "rt_antigravity_cli" -> "Antigravity (Auto: agyd / Debian / Termux)"
+                else -> agent.modelLabel
+            }
+            repository.upsertAgent(
+                agent.copy(
+                    runtimeId = newRuntimeId,
+                    modelLabel = newModelLabel
+                )
+            )
+            _toastBanner.value = "Runtime '${agent.name}' diubah ke $newModelLabel."
         }
     }
 

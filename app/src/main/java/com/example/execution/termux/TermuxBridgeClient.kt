@@ -155,9 +155,16 @@ class TermuxBridgeClient(
                 )
             }
 
-            // Always run a deep fallback probe via /exec if installedDistros, agy, or opencode weren't reported by /health
-            // (e.g. if user is running an older nexa_termux_bridge.py or binaries are inside proot-distro Debian).
-            val enriched = if (baseHealth.installedDistros.isEmpty() || !baseHealth.agy.installed || !baseHealth.opencode.installed) {
+            // Always run a deep fallback probe via /exec so agyd, Debian proot-distro agy, and opencode are detected
+            // even if the user is running an older nexa_termux_bridge.py or has agy-termux installed alongside Debian agy.
+            val enriched = if (
+                baseHealth.installedDistros.isEmpty() ||
+                !baseHealth.agy.installed ||
+                baseHealth.agy.distro == null ||
+                baseHealth.agy.distro == "termux" ||
+                !baseHealth.opencode.installed ||
+                baseHealth.opencode.distro == null
+            ) {
                 enrichHealthViaExec(port, token, baseHealth)
             } else {
                 baseHealth
@@ -176,7 +183,8 @@ class TermuxBridgeClient(
     /**
      * Uses the live /exec endpoint (with cwd="" so it uses Termux's current dir) to inspect:
      * 1. Installed proot-distro rootfs (debian, ubuntu, etc.)
-     * 2. agy / antigravity and opencode binaries in both Termux host and inside proot-distro Debian/Ubuntu
+     * 2. User wrapper scripts (`agyd`, `opencoded`), inside proot-distro Debian/Ubuntu binaries (`agy`, `opencode`),
+     *    and Termux host binaries.
      */
     private fun enrichHealthViaExec(
         port: Int,
@@ -208,48 +216,60 @@ class TermuxBridgeClient(
 
             find_bin() {
               KEY="${'$'}1"
-              shift
-              for BNAME in "${'$'}@"; do
-                P=$(command -v "${'$'}BNAME" 2>/dev/null || true)
-                if [ -n "${'$'}P" ]; then
-                  echo "${'$'}{KEY}_FOUND=termux:${'$'}P"
+              BNAME="${'$'}2"
+              if [ "${'$'}KEY" = "AGY" ]; then
+                # 1) agyd di Termux
+                AGYD_P=$(command -v agyd 2>/dev/null || true)
+                if [ -z "${'$'}AGYD_P" ]; then
+                  for C in "${'$'}HOME/agyd" "${'$'}HOME/bin/agyd" "${'$'}HOME/.local/bin/agyd" "/data/data/com.termux/files/usr/bin/agyd"; do
+                    if [ -f "${'$'}C" ]; then AGYD_P="${'$'}C"; break; fi
+                  done
+                fi
+                if [ -n "${'$'}AGYD_P" ]; then
+                  echo "AGY_FOUND=debian:${'$'}AGYD_P"
                   return 0
                 fi
-              done
-              for D in debian ubuntu; do
-                R="${'$'}ROOTFS_BASE/${'$'}D"
-                if [ -d "${'$'}R" ]; then
-                  for BNAME in "${'$'}@"; do
-                    for SUB in usr/local/bin usr/bin bin root/.local/bin root/.antigravity/bin root/.agy/bin root/.opencode/bin root/.bun/bin root/.npm-global/bin root/bin root/.cargo/bin root/go/bin; do
-                      if [ -f "${'$'}R/${'$'}SUB/${'$'}BNAME" ] || [ -L "${'$'}R/${'$'}SUB/${'$'}BNAME" ]; then
-                        echo "${'$'}{KEY}_FOUND=${'$'}D:/${'$'}SUB/${'$'}BNAME"
+              fi
+
+              # 2) di dalam distro debian
+              R="${'$'}ROOTFS_BASE/debian"
+              if [ -d "${'$'}R" ]; then
+                for SUB in root/.antigravity/bin root/.agy/bin root/.opencode/bin root/.local/bin root/.bun/bin root/.npm-global/bin root/bin usr/local/bin usr/bin bin; do
+                  if [ -f "${'$'}R/${'$'}SUB/${'$'}BNAME" ] || [ -L "${'$'}R/${'$'}SUB/${'$'}BNAME" ]; then
+                    if ! grep -q "agy-termux" "${'$'}R/${'$'}SUB/${'$'}BNAME" 2>/dev/null; then
+                      echo "${'$'}{KEY}_FOUND=debian:/${'$'}SUB/${'$'}BNAME"
+                      return 0
+                    fi
+                  fi
+                done
+                if command -v proot-distro >/dev/null 2>&1; then
+                  IN_P=$(proot-distro login debian --shared-tmp -- env PATH="/root/.antigravity/bin:/root/.agy/bin:/root/.opencode/bin:/root/.local/bin:/root/.bun/bin:/root/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" which "${'$'}BNAME" 2>/dev/null | head -n 1 || true)
+                  if [ -n "${'$'}IN_P" ]; then
+                    case "${'$'}IN_P" in
+                      /data/data/com.termux*) ;;
+                      *)
+                        echo "${'$'}{KEY}_FOUND=debian:${'$'}IN_P"
                         return 0
-                      fi
-                    done
-                    for NVM_BIN in "${'$'}R"/root/.nvm/versions/node/*/bin/"${'$'}BNAME" "${'$'}R"/home/*/.local/bin/"${'$'}BNAME" "${'$'}R"/home/*/.opencode/bin/"${'$'}BNAME" "${'$'}R"/home/*/.antigravity/bin/"${'$'}BNAME"; do
-                      if [ -f "${'$'}NVM_BIN" ] || [ -L "${'$'}NVM_BIN" ]; then
-                        REL="${'$'}{NVM_BIN#${'$'}R}"
-                        echo "${'$'}{KEY}_FOUND=${'$'}D:${'$'}REL"
-                        return 0
-                      fi
-                    done
-                  done
-                  if command -v proot-distro >/dev/null 2>&1; then
-                    for BNAME in "${'$'}@"; do
-                      IN_P=$(proot-distro login "${'$'}D" --shared-tmp -- env PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.local/bin:/root/.antigravity/bin:/root/.agy/bin:/root/.opencode/bin:/root/.bun/bin:/root/.npm-global/bin" which "${'$'}BNAME" 2>/dev/null | head -n 1 || true)
-                      if [ -n "${'$'}IN_P" ]; then
-                        echo "${'$'}{KEY}_FOUND=${'$'}D:${'$'}IN_P"
-                        return 0
-                      fi
-                    done
+                        ;;
+                    esac
                   fi
                 fi
-              done
+              fi
+
+              # 3) Khusus agy: cek agy langsung di Termux (OpenCode wajib di Debian)
+              if [ "${'$'}KEY" = "AGY" ]; then
+                P=$(command -v "${'$'}BNAME" 2>/dev/null || true)
+                if [ -n "${'$'}P" ]; then
+                  echo "AGY_FOUND=termux:${'$'}P"
+                  return 0
+                fi
+              fi
             }
 
-            find_bin AGY agy antigravity
+            find_bin AGY agy
             find_bin OC opencode
-            find_bin PROOT proot-distro
+            P_PROOT=$(command -v proot-distro 2>/dev/null || true)
+            [ -n "${'$'}P_PROOT" ] && echo "PROOT_FOUND=termux:${'$'}P_PROOT"
         """.trimIndent()
 
         return try {
@@ -537,26 +557,48 @@ class TermuxBridgeClient(
 
         val snap = lastHealthSnapshot
         val detectedProbe = when (firstLower) {
-            "agy", "antigravity" -> snap?.agy
-            "opencode" -> snap?.opencode
+            "agy", "antigravity", "agyd" -> snap?.agy
+            "opencode", "opencoded" -> snap?.opencode
             else -> null
         }
 
-        val resolvedExecutable = detectedProbe?.path
+        val rawDetectedPath = detectedProbe?.path
             ?.substringAfterLast(":")
             ?.takeIf { it.startsWith("/") }
-            ?: first
-        val updatedArgs = listOf(resolvedExecutable) + args.drop(1)
+
+        // OpenCode wajib dijalankan di dalam distro debian dengan command opencode
+        if (firstLower == "opencode") {
+            return buildList {
+                add("proot-distro")
+                add("login")
+                add("debian")
+                add("--shared-tmp")
+                add("--")
+                add("env")
+                add("PATH=$PROOT_INNER_PATH")
+                add("opencode")
+                addAll(args.drop(1))
+            }
+        }
+
+        // If the detected path is a Termux host script like `agyd` or `/data/data/com.termux/files/usr/bin/agy`,
+        // NEVER wrap that `/data/data/com.termux/...` path inside `proot-distro login`!
+        if (rawDetectedPath != null && rawDetectedPath.endsWith("/agyd")) {
+            return listOf(rawDetectedPath) + args.drop(1)
+        }
 
         // Determine target proot-distro: either from detected binary location or from selected linuxMode
         val detectedDistro = detectedProbe?.distro?.takeIf { it != "termux" && it.isNotBlank() }
         val targetDistro = detectedDistro
-            ?: linuxMode.distroId
-            ?: snap?.installedDistros?.firstOrNull { it == "debian" || it == "ubuntu" }?.takeIf {
-                firstLower in setOf("agy", "antigravity", "opencode", "remotion", "rea", "claude", "codex")
+            ?: linuxMode.distroId?.takeIf { detectedProbe?.distro != "termux" }
+            ?: snap?.installedDistros?.firstOrNull { it == "debian" }?.takeIf {
+                detectedProbe?.distro != "termux" &&
+                    firstLower in setOf("agy", "antigravity", "remotion", "rea", "claude", "codex")
             }
 
         if (targetDistro != null) {
+            val prootExec = rawDetectedPath?.takeIf { !it.startsWith("/data/data/com.termux") } ?: first
+            val updatedArgs = listOf(prootExec) + args.drop(1)
             return buildList {
                 add("proot-distro")
                 add("login")
@@ -569,7 +611,8 @@ class TermuxBridgeClient(
             }
         }
 
-        return updatedArgs
+        val hostExec = rawDetectedPath ?: first
+        return listOf(hostExec) + args.drop(1)
     }
 
     suspend fun stopAllSessions(port: Int): BridgeStopAllResult = withContext(Dispatchers.IO) {
@@ -621,9 +664,9 @@ class TermuxBridgeClient(
     }
 
     companion object {
-        private val HOST_ONLY_COMMANDS = setOf("adb", "rish", "proot-distro", "pkg", "termux-reload-settings", "sh", "bash")
+        private val HOST_ONLY_COMMANDS = setOf("adb", "rish", "proot-distro", "pkg", "termux-reload-settings", "sh", "bash", "agyd", "opencoded")
         private const val PROOT_INNER_PATH =
-            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.local/bin:/root/.antigravity/bin:/root/.agy/bin:/root/.opencode/bin:/root/.bun/bin:/root/.npm-global/bin:/root/bin:/root/.cargo/bin:/root/go/bin"
+            "/root/.antigravity/bin:/root/.agy/bin:/root/.opencode/bin:/root/.local/bin:/root/.bun/bin:/root/.npm-global/bin:/root/bin:/root/.cargo/bin:/root/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
         /**
          * Wraps Linux CLI commands into `proot-distro login <distro> --shared-tmp -- <args...>`

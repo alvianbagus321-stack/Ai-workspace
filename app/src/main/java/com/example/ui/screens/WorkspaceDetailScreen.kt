@@ -37,6 +37,7 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.Save
@@ -165,6 +166,7 @@ fun WorkspaceDetailScreen(
     onRequestDeleteFile: (String) -> Unit,
     onCreateFile: (String, String) -> Unit,
     onRunConsoleCommand: (String) -> Unit,
+    onUpdateWorkspaceDirectory: (String, Uri?) -> Unit = { _, _ -> },
     contentPadding: PaddingValues
 ) {
     BackHandler(onBack = onBack)
@@ -177,9 +179,38 @@ fun WorkspaceDetailScreen(
     var showClearChatConfirm by remember { mutableStateOf(false) }
     var showNewSessionDialog by remember { mutableStateOf(false) }
     var showSwitchProjectDialog by remember { mutableStateOf(false) }
+    var showEditDirectoryDialog by remember { mutableStateOf(false) }
+    var editDirDraftPath by remember(workspace.rootPath) { mutableStateOf(workspace.rootPath) }
+    var editDirPickedUri by remember { mutableStateOf<Uri?>(null) }
     var showPlanSheet by remember { mutableStateOf(false) }
     var showAgentControlsSheet by remember { mutableStateOf(false) }
     var showAttachmentSheet by remember { mutableStateOf(false) }
+
+    val projectDirPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            editDirPickedUri = treeUri
+            val rawSeg = Uri.decode(treeUri.lastPathSegment.orEmpty())
+            val authority = treeUri.authority.orEmpty()
+            editDirDraftPath = when {
+                authority.contains("com.termux.documents", ignoreCase = true) -> {
+                    when {
+                        rawSeg.startsWith("/data/data/com.termux") -> rawSeg
+                        rawSeg.startsWith("home:") -> "/data/data/com.termux/files/home/" + rawSeg.removePrefix("home:").trimStart('/')
+                        else -> "/data/data/com.termux/files/home/" + rawSeg.trimStart('/')
+                    }
+                }
+                rawSeg.startsWith("primary:") -> {
+                    val rel = rawSeg.removePrefix("primary:").trimStart('/')
+                    if (rel.isBlank()) "/storage/emulated/0" else "/storage/emulated/0/$rel"
+                }
+                rawSeg.startsWith("raw:") -> rawSeg.removePrefix("raw:")
+                rawSeg.startsWith("/storage/") || rawSeg.startsWith("/data/data/com.termux") -> rawSeg
+                else -> workspace.rootPath
+            }
+        }
+    }
 
     // Composer state lifted here so AgentWorkspaceControlSheet can also prefill or trigger steering seamlessly
     var chatPrompt by remember { mutableStateOf("") }
@@ -242,7 +273,12 @@ fun WorkspaceDetailScreen(
     val selectedSessionAgent = remember(activeSession?.selectedAgentId, availableAgents) {
         activeSession?.selectedAgentId?.let { id -> availableAgents.firstOrNull { it.id == id } }
     }
-    val activeAgentName = selectedSessionAgent?.name ?: "Atlas Coordinator"
+    val defaultTeamCoordinator = remember(workspace.defaultTeamId, availableAgents) {
+        availableAgents.firstOrNull { it.teamId == workspace.defaultTeamId && it.role == "COORDINATOR" }
+            ?: availableAgents.firstOrNull { it.teamId == workspace.defaultTeamId }
+            ?: availableAgents.firstOrNull()
+    }
+    val activeAgentName = selectedSessionAgent?.name ?: defaultTeamCoordinator?.name ?: "Atlas Coordinator"
     val activeAgentRole = selectedSessionAgent?.role ?: "Auto Squad"
 
     val tabs = listOf("Chat", "MCP ($mcpCount)", "Files", "Plan (${tasks.size})", "Console")
@@ -274,13 +310,14 @@ fun WorkspaceDetailScreen(
             Column(
                 modifier = Modifier
                     .weight(1f)
-                    .clip(RoundedCornerShape(NexaRadius.sm))
-                    .clickable(enabled = allWorkspaces.size > 1) { showSwitchProjectDialog = true }
                     .padding(vertical = 2.dp)
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(NexaRadius.sm))
+                        .clickable(enabled = allWorkspaces.size > 1) { showSwitchProjectDialog = true }
                 ) {
                     Text(
                         text = workspace.name,
@@ -296,13 +333,32 @@ fun WorkspaceDetailScreen(
                         )
                     }
                 }
-                Text(
-                    text = workspace.rootPath,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(NexaRadius.sm))
+                        .clickable {
+                            editDirDraftPath = workspace.rootPath
+                            editDirPickedUri = null
+                            showEditDirectoryDialog = true
+                        }
+                        .testTag("workspace_header_directory_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.FolderOpen,
+                        contentDescription = "Ubah Direktori Project",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = workspace.rootPath,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
             if (selectedTab == 0 && (messages.isNotEmpty() || sessions.size > 1) && !runState.isRunning) {
                 TactileGlassCircleButton(
@@ -568,6 +624,80 @@ fun WorkspaceDetailScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showNewSessionDialog = false }) { Text("Batal") }
+            }
+        )
+    }
+
+    if (showEditDirectoryDialog) {
+        val slugPreview = workspace.name.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-').ifBlank { "project" }
+        AlertDialog(
+            onDismissRequest = { showEditDirectoryDialog = false },
+            title = { Text("Pilih Direktori Project · ${workspace.name}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(NexaSpacing.xs)) {
+                    Text(
+                        text = "Pilih direktori kerja untuk '${workspace.name}'. Semua perintah agent dan terminal di project ini akan dijalankan di folder ini:",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    val presets = listOf(
+                        "Termux (~)" to "/data/data/com.termux/files/home/$slugPreview",
+                        "Storage (/sdcard)" to "/storage/emulated/0/Projects/$slugPreview",
+                        "Debian (/root)" to "/data/data/com.termux/files/usr/var/lib/proot-distro/installed-rootfs/debian/root/$slugPreview"
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(presets) { (label, presetPath) ->
+                            FilterChip(
+                                selected = editDirDraftPath == presetPath,
+                                onClick = {
+                                    editDirDraftPath = presetPath
+                                    editDirPickedUri = null
+                                },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = editDirDraftPath,
+                        onValueChange = { editDirDraftPath = it },
+                        label = { Text("Path Direktori Project") },
+                        singleLine = true,
+                        textStyle = MonoCodeStyle,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("detail_edit_directory_input")
+                    )
+                    OutlinedButton(
+                        onClick = { projectDirPickerLauncher.launch(null) },
+                        shape = RoundedCornerShape(NexaRadius.md),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.FolderOpen,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Browse Folder dari Penyimpanan / Termux")
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (editDirDraftPath.isNotBlank() || editDirPickedUri != null) {
+                            onUpdateWorkspaceDirectory(editDirDraftPath.trim(), editDirPickedUri)
+                        }
+                        showEditDirectoryDialog = false
+                    }
+                ) {
+                    Text("Simpan Direktori")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEditDirectoryDialog = false }) {
+                    Text("Batal")
+                }
             }
         )
     }

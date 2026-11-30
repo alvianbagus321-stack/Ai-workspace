@@ -330,75 +330,166 @@ class DeviceToolBroker(
                         append(rawPrompt)
                     }
 
-                    val preferOpenCode = requestedRuntimeId == "rt_opencode"
-                    val candidates = buildList {
-                        if (preferOpenCode) {
-                            if (health.opencode.installed) add("opencode")
-                            if (health.agy.installed) add("agy")
-                            if (isEmpty()) {
-                                add("opencode")
-                                add("agy")
-                            }
-                        } else {
-                            if (health.agy.installed) add("agy")
-                            if (health.opencode.installed) add("opencode")
-                            if (isEmpty()) {
-                                add("agy")
-                                add("opencode")
-                            }
-                        }
+                    val agentEntity = runCatching { repository.getAgentById(request.agentId) }.getOrNull()
+                    val effectiveRuntimeId = agentEntity?.runtimeId?.takeIf { it.isNotBlank() }
+                        ?: requestedRuntimeId.ifBlank { "rt_antigravity_cli" }
+                    val isOpenCode = effectiveRuntimeId.contains("opencode", ignoreCase = true)
+                    val agyMode = when (effectiveRuntimeId) {
+                        "rt_antigravity_agyd" -> "agyd"
+                        "rt_antigravity_debian" -> "debian"
+                        "rt_antigravity_termux" -> "termux"
+                        else -> "auto"
+                    }
+                    val chosenRuntime = when {
+                        isOpenCode -> "opencode (debian)"
+                        agyMode == "agyd" -> "agyd"
+                        agyMode == "debian" -> "agy (debian)"
+                        agyMode == "termux" -> "agy (termux)"
+                        else -> "agyd / agy"
                     }
 
                     val ansiRegex = Regex("\u001B\\[[;?0-9]*[a-zA-Z]")
                     val cleanAgentSlug = request.agentId.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').take(12).ifBlank { "agent" }
                     val agentTermSessionId = "term_${cleanAgentSlug}_${request.toolCallId.takeLast(6)}"
-                    var chosenRuntime = candidates.first()
-                    var lastExec = termuxBridgeClient.executeCommand(
+
+                    val runnerScript = if (isOpenCode) {
+                        // OpenCode: wajib dijalankan di dalam distro debian dengan command opencode
+                        """
+                        PROMPT="${'$'}1"
+                        TARGET_DIR="${'$'}2"
+                        if ! command -v proot-distro >/dev/null 2>&1; then
+                          echo "proot-distro tidak ditemukan di Termux. OpenCode wajib dijalankan di dalam distro debian." >&2
+                          exit 127
+                        fi
+                        proot-distro login debian --shared-tmp -- bash -lc '
+                          PROMPT="${'$'}1"
+                          TARGET_DIR="${'$'}2"
+                          [ -f /root/.bashrc ] && . /root/.bashrc >/dev/null 2>&1 || true
+                          [ -f /root/.profile ] && . /root/.profile >/dev/null 2>&1 || true
+                          if [ -n "${'$'}TARGET_DIR" ] && [ -d "${'$'}TARGET_DIR" ]; then
+                            cd "${'$'}TARGET_DIR" 2>/dev/null || true
+                          fi
+                          export PATH="/root/.opencode/bin:/root/.local/bin:/root/.bun/bin:/root/.npm-global/bin:/root/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${'$'}PATH"
+                          for EXTRA_D in /root/.nvm/versions/node/*/bin /home/*/.opencode/bin /home/*/.local/bin /home/*/.bun/bin; do
+                            [ -d "${'$'}EXTRA_D" ] && PATH="${'$'}EXTRA_D:${'$'}PATH"
+                          done
+                          opencode run "${'$'}PROMPT" </dev/null
+                          RC=${'$'}?
+                          if [ ${'$'}RC -ne 0 ]; then
+                            opencode -p "${'$'}PROMPT" </dev/null
+                            RC=${'$'}?
+                          fi
+                          exit ${'$'}RC
+                        ' nexa-opencode "${'$'}PROMPT" "${'$'}TARGET_DIR"
+                        exit ${'$'}?
+                        """.trimIndent()
+                    } else {
+                        // Antigravity: 3 cara eksekusi (1: agyd, 2: agy di dalam distro debian, 3: agy di Termux)
+                        """
+                        PROMPT="${'$'}1"
+                        TARGET_DIR="${'$'}2"
+                        MODE="${'$'}3"
+                        if [ -n "${'$'}TARGET_DIR" ] && [ -d "${'$'}TARGET_DIR" ]; then
+                          cd "${'$'}TARGET_DIR" 2>/dev/null || true
+                        fi
+                        export PATH="${'$'}HOME/.local/bin:${'$'}HOME/bin:${'$'}HOME/.antigravity/bin:${'$'}HOME/.agy/bin:/data/data/com.termux/files/usr/bin:${'$'}PATH"
+
+                        # 1) Script 'agyd' (otomatis login debian & buka agy)
+                        run_agyd() {
+                          AGYD_BIN=$(command -v agyd 2>/dev/null || true)
+                          if [ -z "${'$'}AGYD_BIN" ]; then
+                            for CAND in "${'$'}HOME/agyd" "${'$'}HOME/bin/agyd" "${'$'}HOME/.local/bin/agyd" "/data/data/com.termux/files/usr/bin/agyd"; do
+                              if [ -f "${'$'}CAND" ]; then AGYD_BIN="${'$'}CAND"; break; fi
+                            done
+                          fi
+                          [ -n "${'$'}AGYD_BIN" ] || return 127
+                          if grep -qE '\${'$'}@|\${'$'}\*|\${'$'}1' "${'$'}AGYD_BIN" 2>/dev/null; then
+                            OUT=$("${'$'}AGYD_BIN" -p "${'$'}PROMPT" </dev/null 2>&1)
+                            RC=${'$'}?
+                          elif grep -q 'proot-distro' "${'$'}AGYD_BIN" 2>/dev/null && grep -q 'agy' "${'$'}AGYD_BIN" 2>/dev/null; then
+                            MOD_SCRIPT=$(sed 's/\bagy\b/agy "\\${'$'}@"/' "${'$'}AGYD_BIN" 2>/dev/null)
+                            OUT=$(sh -c "${'$'}MOD_SCRIPT" nexa-agyd -p "${'$'}PROMPT" </dev/null 2>&1)
+                            RC=${'$'}?
+                          else
+                            OUT=$("${'$'}AGYD_BIN" -p "${'$'}PROMPT" </dev/null 2>&1)
+                            RC=${'$'}?
+                          fi
+                          if printf "%s" "${'$'}OUT" | grep -q "agy-termux"; then
+                            return 1
+                          fi
+                          printf "%s\n" "${'$'}OUT"
+                          return ${'$'}RC
+                        }
+
+                        # 2) 'agy' di dalam distro debian (proot-distro login debian)
+                        run_agy_debian() {
+                          command -v proot-distro >/dev/null 2>&1 || return 127
+                          proot-distro login debian --shared-tmp -- bash -lc '
+                            PROMPT="${'$'}1"
+                            TARGET_DIR="${'$'}2"
+                            [ -f /root/.bashrc ] && . /root/.bashrc >/dev/null 2>&1 || true
+                            [ -f /root/.profile ] && . /root/.profile >/dev/null 2>&1 || true
+                            if [ -n "${'$'}TARGET_DIR" ] && [ -d "${'$'}TARGET_DIR" ]; then
+                              cd "${'$'}TARGET_DIR" 2>/dev/null || true
+                            fi
+                            export PATH="/root/.antigravity/bin:/root/.agy/bin:/root/.local/bin:/root/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                            command -v agy >/dev/null 2>&1 || exit 127
+                            agy -p "${'$'}PROMPT" </dev/null
+                          ' nexa-agy-debian "${'$'}PROMPT" "${'$'}TARGET_DIR"
+                          return ${'$'}?
+                        }
+
+                        # 3) 'agy' langsung di Termux
+                        run_agy_termux() {
+                          HOST_AGY=$(command -v agy 2>/dev/null || true)
+                          [ -n "${'$'}HOST_AGY" ] || return 127
+                          unset PROOT_TMP_DIR PROOT_ROOTFS PROOT_L2S_DIR
+                          "${'$'}HOST_AGY" -p "${'$'}PROMPT" </dev/null
+                          return ${'$'}?
+                        }
+
+                        case "${'$'}MODE" in
+                          agyd)
+                            run_agyd || run_agy_debian || run_agy_termux
+                            exit ${'$'}?
+                            ;;
+                          debian)
+                            run_agy_debian || run_agyd || run_agy_termux
+                            exit ${'$'}?
+                            ;;
+                          termux)
+                            run_agy_termux || run_agyd || run_agy_debian
+                            exit ${'$'}?
+                            ;;
+                          *)
+                            run_agyd && exit 0
+                            run_agy_debian && exit 0
+                            run_agy_termux && exit 0
+                            ;;
+                        esac
+
+                        echo "Gagal menjalankan Antigravity: pastikan 'agyd', 'agy' di dalam distro debian, atau 'agy' di Termux sudah terpasang." >&2
+                        exit 127
+                        """.trimIndent()
+                    }
+
+                    val lastExec = termuxBridgeClient.executeCommand(
                         port = bridgePort,
-                        args = if (chosenRuntime == "opencode") listOf("opencode", "run", contextualPrompt) else listOf("agy", "-p", contextualPrompt),
+                        args = listOf("sh", "-c", runnerScript, "nexa-ai", contextualPrompt, workspaceRootPath, agyMode),
                         workingDir = workspaceRootPath,
-                        timeoutSec = 90,
+                        timeoutSec = 100,
                         linuxMode = linuxMode,
                         agentId = request.agentId,
                         agentName = request.agentName,
                         terminalSessionId = agentTermSessionId
                     )
-                    if (!lastExec.success && chosenRuntime == "opencode" && lastExec.stdout.isBlank()) {
-                        lastExec = termuxBridgeClient.executeCommand(
-                            port = bridgePort,
-                            args = listOf("opencode", "-p", contextualPrompt),
-                            workingDir = workspaceRootPath,
-                            timeoutSec = 90,
-                            linuxMode = linuxMode,
-                            agentId = request.agentId,
-                            agentName = request.agentName,
-                            terminalSessionId = agentTermSessionId
-                        )
-                    }
-                    if (!lastExec.success && lastExec.stdout.isBlank() && candidates.size > 1) {
-                        val fallbackRuntime = candidates[1]
-                        val fallbackExec = termuxBridgeClient.executeCommand(
-                            port = bridgePort,
-                            args = if (fallbackRuntime == "opencode") listOf("opencode", "run", contextualPrompt) else listOf("agy", "-p", contextualPrompt),
-                            workingDir = workspaceRootPath,
-                            timeoutSec = 90,
-                            linuxMode = linuxMode,
-                            agentId = request.agentId,
-                            agentName = request.agentName,
-                            terminalSessionId = agentTermSessionId
-                        )
-                        if (fallbackExec.success || fallbackExec.stdout.isNotBlank()) {
-                            chosenRuntime = fallbackRuntime
-                            lastExec = fallbackExec
-                        }
-                    }
 
                     val cleanOut = lastExec.stdout.replace(ansiRegex, "").trim()
                     val cleanErr = lastExec.stderr.replace(ansiRegex, "").trim()
-                    val runtimeProbe = if (chosenRuntime == "opencode") health.opencode else health.agy
+                    val runtimeProbe = if (isOpenCode) health.opencode else health.agy
                     val envUsed = runtimeProbe.distro?.takeIf { it.isNotBlank() } ?: linuxMode.label
 
-                    if (lastExec.success || cleanOut.isNotBlank()) {
+                    if (lastExec.success || (cleanOut.isNotBlank() && !cleanOut.contains("[agy-termux] This standalone port"))) {
                         val replyText = cleanOut.ifBlank { cleanErr.ifBlank { "Perintah selesai dieksekusi oleh $chosenRuntime." } }
                         ToolCallResult(
                             toolCallId = request.toolCallId,
@@ -416,12 +507,15 @@ class DeviceToolBroker(
                             verificationResult = VerificationResult(true, "Executed via $chosenRuntime ($envUsed · session ${lastExec.terminalSessionId})")
                         )
                     } else {
+                        val combinedErr = listOf(cleanOut, cleanErr).filter { it.isNotBlank() }.joinToString("\n")
                         val diagnosticMsg = buildString {
                             append("Gagal menjalankan AI CLI `$chosenRuntime` di $envUsed [Sesi ${lastExec.terminalSessionId}] (exit ${lastExec.exitCode}). ")
-                            if (cleanErr.isNotBlank()) {
-                                append("\nOutput CLI: ${cleanErr.take(400)}")
+                            if (combinedErr.isNotBlank()) {
+                                append("\nOutput CLI: ${combinedErr.take(500)}")
+                            } else if (isOpenCode) {
+                                append("Pastikan `opencode` sudah terpasang dan dikonfigurasi di Termux atau `proot-distro login debian`.")
                             } else {
-                                append("Pastikan `agy` atau `opencode` sudah terpasang dan sudah login di Termux atau `proot-distro login debian`.")
+                                append("Pastikan `agyd` atau `agy` sudah terpasang dan sudah login di `proot-distro login debian` atau Termux.")
                             }
                         }
                         ToolCallResult(
@@ -431,14 +525,14 @@ class DeviceToolBroker(
                             structuredOutput = mapOf(
                                 "runtimeUsed" to chosenRuntime,
                                 "environment" to envUsed,
-                                "stderr" to cleanErr,
+                                "stderr" to combinedErr,
                                 "terminalSessionId" to lastExec.terminalSessionId
                             ),
                             humanReadableSummary = diagnosticMsg,
                             exitCode = lastExec.exitCode,
                             durationMs = lastExec.durationMs,
                             errorCode = "AI_CLI_EXEC_FAILED",
-                            diagnostics = cleanErr,
+                            diagnostics = combinedErr,
                             verificationResult = VerificationResult(false, "CLI exited with ${lastExec.exitCode} in ${lastExec.terminalSessionId}")
                         )
                     }

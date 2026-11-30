@@ -263,12 +263,68 @@ def detect_runtime(cmd: str, distros=None):
     if distros is None:
         distros = detect_installed_distros()
     env = get_extended_host_env()
-    names = ["agy", "antigravity"] if cmd == "agy" else [cmd]
-    host_path = None
-    for n in names:
-        host_path = shutil.which(n, path=env.get("PATH"))
-        if host_path:
-            break
+    if cmd == "agy":
+        # 1) agyd di Termux
+        agyd_path = shutil.which("agyd", path=env.get("PATH"))
+        if not agyd_path:
+            for cand in [os.path.join(TERMUX_HOME, "agyd"), os.path.join(TERMUX_HOME, "bin", "agyd"), os.path.join(TERMUX_HOME, ".local", "bin", "agyd"), os.path.join(TERMUX_PREFIX, "bin", "agyd")]:
+                if os.path.isfile(cand):
+                    agyd_path = cand
+                    break
+        if agyd_path:
+            return {
+                "installed": True,
+                "path": agyd_path,
+                "version": f"agyd ({agyd_path})",
+                "distro": "debian",
+                "authenticated": True,
+            }
+        # 2) agy di dalam distro debian
+        inside_debian = find_in_proot_rootfs("debian", ["agy"])
+        if inside_debian:
+            return {
+                "installed": True,
+                "path": f"proot-distro:debian:{inside_debian}",
+                "version": f"debian ({inside_debian})",
+                "distro": "debian",
+                "authenticated": True,
+            }
+        # 3) agy di Termux
+        host_agy = shutil.which("agy", path=env.get("PATH"))
+        if host_agy:
+            return {
+                "installed": True,
+                "path": host_agy,
+                "version": f"termux ({host_agy})",
+                "distro": "termux",
+                "authenticated": True,
+            }
+        return {"installed": False, "path": None, "version": None, "distro": None, "authenticated": False}
+
+    if cmd == "opencode":
+        # OpenCode wajib di dalam distro debian dengan command opencode
+        inside_oc = find_in_proot_rootfs("debian", ["opencode"])
+        if inside_oc:
+            return {
+                "installed": True,
+                "path": f"proot-distro:debian:{inside_oc}",
+                "version": f"debian ({inside_oc})",
+                "distro": "debian",
+                "authenticated": True,
+            }
+        return {"installed": False, "path": None, "version": None, "distro": "debian", "authenticated": False}
+
+    for d in distros:
+        inside_path = find_in_proot_rootfs(d, [cmd])
+        if inside_path:
+            return {
+                "installed": True,
+                "path": f"proot-distro:{d}:{inside_path}",
+                "version": f"{d} ({inside_path})",
+                "distro": d,
+                "authenticated": True,
+            }
+    host_path = shutil.which(cmd, path=env.get("PATH"))
     if host_path:
         try:
             proc = subprocess.run([host_path, "--version"], capture_output=True, text=True, timeout=5, shell=False, env=env)
@@ -283,17 +339,6 @@ def detect_runtime(cmd: str, distros=None):
             "distro": "termux",
             "authenticated": True,
         }
-
-    for d in distros:
-        inside_path = find_in_proot_rootfs(d, names)
-        if inside_path:
-            return {
-                "installed": True,
-                "path": f"proot-distro:{d}:{inside_path}",
-                "version": f"{d} ({inside_path})",
-                "distro": d,
-                "authenticated": True,
-            }
     return {"installed": False, "path": None, "version": None, "distro": None, "authenticated": False}
 
 
@@ -374,7 +419,12 @@ class NexaBridgeHandler(BaseHTTPRequestHandler):
 
         if self.path == "/exec":
             args = body.get("args")
-            raw_cwd = body.get("cwd") or ""
+            raw_cwd = os.path.expanduser((body.get("cwd") or "").strip())
+            if raw_cwd and (raw_cwd.startswith(TERMUX_HOME) or raw_cwd.startswith("/storage/emulated/0") or raw_cwd.startswith("/sdcard")):
+                try:
+                    os.makedirs(raw_cwd, exist_ok=True)
+                except Exception:
+                    pass
             cwd = raw_cwd if (raw_cwd and os.path.isdir(raw_cwd) and os.access(raw_cwd, os.R_OK | os.X_OK)) else TERMUX_HOME
             if not os.path.isdir(cwd):
                 cwd = os.getcwd()

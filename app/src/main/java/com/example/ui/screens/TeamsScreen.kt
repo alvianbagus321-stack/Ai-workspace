@@ -92,6 +92,7 @@ fun TeamsScreen(
     onAddAgent: (teamId: String, name: String, role: AgentRole, runtimeId: String, modelLabel: String, permissionMode: DeviceAccessMode) -> Unit,
     onRemoveAgent: (String) -> Unit,
     onUpdateTeamMode: (AgentTeamEntity, OrchestrationMode) -> Unit,
+    onUpdateAgentRuntime: (AgentEntity, String) -> Unit = { _, _ -> },
     onDownloadSkillFromUrl: (url: String, optionalName: String, category: String) -> Unit,
     onCreateCustomSkill: (name: String, category: String, description: String, markdown: String, shared: Boolean) -> Unit,
     onToggleSkillEnabled: (String, Boolean) -> Unit,
@@ -548,8 +549,12 @@ fun TeamsScreen(
     addAgentTargetTeamId?.let { targetTeamId ->
         var name by remember { mutableStateOf("") }
         var role by remember { mutableStateOf(AgentRole.DEVELOPER) }
-        var runtimeId by remember {
-            mutableStateOf(runtimes.firstOrNull { it.id == "rt_opencode" }?.id ?: runtimes.firstOrNull()?.id.orEmpty())
+        var runtimeId by remember(runtimes) {
+            mutableStateOf(
+                runtimes.firstOrNull { it.id == "rt_opencode" }?.id
+                    ?: runtimes.firstOrNull()?.id
+                    ?: "rt_opencode"
+            )
         }
         var modelLabel by remember { mutableStateOf("Runtime default") }
         val selectedRuntime = runtimes.firstOrNull { it.id == runtimeId }
@@ -643,6 +648,23 @@ fun TeamsScreen(
                         label = agent.status.lowercase(),
                         color = if (agent.status == "RUNNING") nexaColors.success else MaterialTheme.colorScheme.primary
                     )
+                }
+
+                Text(
+                    text = "Pilih CLI Runtime Agent",
+                    style = MaterialTheme.typography.labelLarge
+                )
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(runtimes) { candidateRt ->
+                        FilterChip(
+                            selected = candidateRt.id == agent.runtimeId,
+                            onClick = {
+                                onUpdateAgentRuntime(agent, candidateRt.id)
+                                inspectedAgent = agent.copy(runtimeId = candidateRt.id)
+                            },
+                            label = { Text(candidateRt.displayName) }
+                        )
+                    }
                 }
 
                 PrecisionSectionGroup {

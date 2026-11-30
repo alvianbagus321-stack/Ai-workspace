@@ -48,70 +48,138 @@ class NexaRepository(
      * Does NOT invent fake authenticated sessions, fake tokens, or fake device runtime installs.
      */
     suspend fun ensureDefaultsSeeded() {
-        val existingRuntimes = runtimeDao.getAll()
-        if (existingRuntimes.isEmpty()) {
-            runtimeDao.upsertAll(
-                listOf(
-                    AgentRuntimeEntity(
-                        id = "rt_antigravity_cli",
-                        runtimeType = RuntimeType.ANTIGRAVITY_CLI.name,
-                        displayName = "Antigravity CLI (Termux)",
-                        executableCommand = "agy",
-                        acpArgs = "acp",
-                        detectedVersion = null,
-                        installed = false,
-                        authState = AuthState.LOGIN_REQUIRED.name,
-                        authGuidance = "Requires official Antigravity CLI login inside Termux (`agy` guided sign-in). Nexa never collects credentials or browser cookies.",
-                        supportsProfiles = true,
-                        multiProfileIsolationVerified = false,
-                        protocolType = ProtocolType.ACP.name,
-                        supportsAcp = true,
-                        supportsSessionResume = true,
-                        supportsImageInput = true,
-                        supportsExternalMcpTools = true,
-                        statusNote = "Not yet probed on Termux bridge. Multi-account isolation requires on-device verification before enabling."
-                    ),
-                    AgentRuntimeEntity(
-                        id = "rt_opencode",
-                        runtimeType = RuntimeType.OPENCODE.name,
-                        displayName = "OpenCode",
-                        executableCommand = "opencode",
-                        acpArgs = "acp",
-                        detectedVersion = null,
-                        installed = false,
-                        authState = AuthState.NOT_REQUIRED.name,
-                        authGuidance = "No Nexa account profile required. Uses your OpenCode local configuration or selected model provider.",
-                        supportsProfiles = false,
-                        multiProfileIsolationVerified = false,
-                        protocolType = ProtocolType.ACP.name,
-                        supportsAcp = true,
-                        supportsSessionResume = true,
-                        supportsImageInput = false,
-                        supportsExternalMcpTools = true,
-                        statusNote = "Ready to configure without a Nexa login. Probe via Termux bridge to verify binary and provider config."
-                    ),
-                    AgentRuntimeEntity(
-                        id = "rt_custom_acp",
-                        runtimeType = RuntimeType.CUSTOM_ACP.name,
-                        displayName = "Custom ACP CLI",
-                        executableCommand = "",
-                        acpArgs = "acp",
-                        detectedVersion = null,
-                        installed = false,
-                        authState = AuthState.UNKNOWN.name,
-                        authGuidance = "Configure any local ARM64 CLI that speaks JSON-RPC 2.0 Agent Client Protocol over stdio.",
-                        supportsProfiles = false,
-                        multiProfileIsolationVerified = false,
-                        protocolType = ProtocolType.ACP.name,
-                        supportsAcp = true,
-                        supportsSessionResume = false,
-                        supportsImageInput = false,
-                        supportsExternalMcpTools = false,
-                        statusNote = "Awaiting user binary path and capability handshake."
-                    )
-                )
+        val existingById = runtimeDao.getAll().associateBy { it.id }
+        val defaultRuntimes = listOf(
+            AgentRuntimeEntity(
+                id = "rt_antigravity_cli",
+                runtimeType = RuntimeType.ANTIGRAVITY_CLI.name,
+                displayName = "Antigravity (Auto: agyd / Debian / Termux)",
+                executableCommand = "agyd / agy",
+                acpArgs = "-p",
+                detectedVersion = null,
+                installed = false,
+                authState = AuthState.LOGIN_REQUIRED.name,
+                authGuidance = "Mencoba otomatis 3 cara: (1) script `agyd`, (2) `agy` di dalam distro `debian`, atau (3) `agy` di Termux.",
+                supportsProfiles = true,
+                multiProfileIsolationVerified = false,
+                protocolType = ProtocolType.ACP.name,
+                supportsAcp = true,
+                supportsSessionResume = true,
+                supportsImageInput = true,
+                supportsExternalMcpTools = true,
+                statusNote = "Otomatis mendeteksi agyd, agy di distro Debian, atau agy di Termux."
+            ),
+            AgentRuntimeEntity(
+                id = "rt_antigravity_agyd",
+                runtimeType = RuntimeType.ANTIGRAVITY_CLI.name,
+                displayName = "Antigravity (agyd)",
+                executableCommand = "agyd",
+                acpArgs = "-p",
+                detectedVersion = null,
+                installed = false,
+                authState = AuthState.LOGIN_REQUIRED.name,
+                authGuidance = "Menjalankan script `agyd` di Termux yang otomatis login Debian dan membuka `agy`.",
+                supportsProfiles = true,
+                multiProfileIsolationVerified = false,
+                protocolType = ProtocolType.ACP.name,
+                supportsAcp = true,
+                supportsSessionResume = true,
+                supportsImageInput = true,
+                supportsExternalMcpTools = true,
+                statusNote = "Menggunakan script custom `agyd` di Termux."
+            ),
+            AgentRuntimeEntity(
+                id = "rt_antigravity_debian",
+                runtimeType = RuntimeType.ANTIGRAVITY_CLI.name,
+                displayName = "Antigravity (agy di Distro Debian)",
+                executableCommand = "proot-distro login debian -- agy",
+                acpArgs = "-p",
+                detectedVersion = null,
+                installed = false,
+                authState = AuthState.LOGIN_REQUIRED.name,
+                authGuidance = "Menjalankan binary Linux resmi `agy` di dalam `proot-distro login debian`.",
+                supportsProfiles = true,
+                multiProfileIsolationVerified = false,
+                protocolType = ProtocolType.ACP.name,
+                supportsAcp = true,
+                supportsSessionResume = true,
+                supportsImageInput = true,
+                supportsExternalMcpTools = true,
+                statusNote = "Menggunakan `agy` di dalam proot-distro Debian."
+            ),
+            AgentRuntimeEntity(
+                id = "rt_antigravity_termux",
+                runtimeType = RuntimeType.ANTIGRAVITY_CLI.name,
+                displayName = "Antigravity (agy di Termux)",
+                executableCommand = "agy",
+                acpArgs = "-p",
+                detectedVersion = null,
+                installed = false,
+                authState = AuthState.LOGIN_REQUIRED.name,
+                authGuidance = "Menjalankan `agy` langsung di Termux (native Termux di luar PRoot).",
+                supportsProfiles = true,
+                multiProfileIsolationVerified = false,
+                protocolType = ProtocolType.ACP.name,
+                supportsAcp = true,
+                supportsSessionResume = true,
+                supportsImageInput = true,
+                supportsExternalMcpTools = true,
+                statusNote = "Menggunakan `agy` langsung di Termux."
+            ),
+            AgentRuntimeEntity(
+                id = "rt_opencode",
+                runtimeType = RuntimeType.OPENCODE.name,
+                displayName = "OpenCode (Distro Debian)",
+                executableCommand = "opencode",
+                acpArgs = "run",
+                detectedVersion = null,
+                installed = false,
+                authState = AuthState.NOT_REQUIRED.name,
+                authGuidance = "Wajib dijalankan di dalam `proot-distro login debian` dengan command `opencode`.",
+                supportsProfiles = false,
+                multiProfileIsolationVerified = false,
+                protocolType = ProtocolType.ACP.name,
+                supportsAcp = true,
+                supportsSessionResume = true,
+                supportsImageInput = false,
+                supportsExternalMcpTools = true,
+                statusNote = "Menjalankan `opencode` di dalam proot-distro Debian."
+            ),
+            AgentRuntimeEntity(
+                id = "rt_custom_acp",
+                runtimeType = RuntimeType.CUSTOM_ACP.name,
+                displayName = "Custom ACP CLI",
+                executableCommand = "",
+                acpArgs = "acp",
+                detectedVersion = null,
+                installed = false,
+                authState = AuthState.UNKNOWN.name,
+                authGuidance = "Configure any local ARM64 CLI that speaks JSON-RPC 2.0 Agent Client Protocol over stdio.",
+                supportsProfiles = false,
+                multiProfileIsolationVerified = false,
+                protocolType = ProtocolType.ACP.name,
+                supportsAcp = true,
+                supportsSessionResume = false,
+                supportsImageInput = false,
+                supportsExternalMcpTools = false,
+                statusNote = "Awaiting user binary path and capability handshake."
             )
-        }
+        )
+        runtimeDao.upsertAll(
+            defaultRuntimes.map { def ->
+                val prev = existingById[def.id]
+                if (prev != null) {
+                    def.copy(
+                        installed = prev.installed,
+                        detectedVersion = prev.detectedVersion,
+                        authState = prev.authState,
+                        statusNote = prev.statusNote
+                    )
+                } else {
+                    def
+                }
+            }
+        )
 
         // Ensure default team templates exist
         if (teamAndAgentDao.getTeamById("team_android_dev") == null) {
@@ -416,27 +484,62 @@ class NexaRepository(
         }
     }
 
+    fun normalizeDirectoryPath(rawPath: String, fallbackSlug: String): String {
+        val trimmed = rawPath.trim()
+        if (trimmed.isBlank()) {
+            val defaultDir = File(appWorkspacesRoot, fallbackSlug).apply { mkdirs() }
+            return runCatching { defaultDir.canonicalPath }.getOrDefault(defaultDir.absolutePath)
+        }
+        val expanded = when {
+            trimmed == "~" -> "/data/data/com.termux/files/home"
+            trimmed.startsWith("~/") -> "/data/data/com.termux/files/home/" + trimmed.removePrefix("~/")
+            trimmed.startsWith("/sdcard/") -> "/storage/emulated/0/" + trimmed.removePrefix("/sdcard/")
+            trimmed == "/sdcard" -> "/storage/emulated/0"
+            else -> trimmed
+        }.trimEnd('/').ifBlank { "/data/data/com.termux/files/home/$fallbackSlug" }
+
+        val dirFile = File(expanded)
+        runCatching {
+            if (dirFile.mkdirs() || dirFile.exists()) {
+                val readme = File(dirFile, "README.md")
+                if (dirFile.canWrite() && !readme.exists() && (dirFile.listFiles()?.isEmpty() == true)) {
+                    readme.writeText("# Project Workspace\n\nManaged by Nexa Agent Hub.\n")
+                }
+            }
+        }
+        return runCatching {
+            if (dirFile.exists()) dirFile.canonicalPath else expanded
+        }.getOrDefault(expanded)
+    }
+
     suspend fun createWorkspace(
         name: String,
         instructions: String,
         defaultTeamId: String?,
-        safTreeUri: String? = null
+        safTreeUri: String? = null,
+        customRootPath: String? = null
     ): WorkspaceEntity {
         val safeSlug = name.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-').ifBlank { "workspace" }
         val id = "ws_${UUID.randomUUID().toString().take(8)}"
-        val dir = File(appWorkspacesRoot, "${safeSlug}_${id.takeLast(4)}").apply { mkdirs() }
-        val readme = File(dir, "README.md")
-        if (!readme.exists()) {
-            readme.writeText("# $name\n\nWorkspace created in Nexa Agent Hub.\n")
+        val resolvedRootPath = if (!customRootPath.isNullOrBlank()) {
+            normalizeDirectoryPath(customRootPath, "${safeSlug}_${id.takeLast(4)}")
+        } else {
+            val dir = File(appWorkspacesRoot, "${safeSlug}_${id.takeLast(4)}").apply { mkdirs() }
+            val readme = File(dir, "README.md")
+            if (!readme.exists()) {
+                readme.writeText("# $name\n\nWorkspace created in Nexa Agent Hub.\n")
+            }
+            dir.canonicalPath
         }
+        val dirObj = File(resolvedRootPath)
         val entity = WorkspaceEntity(
             id = id,
             name = name.trim(),
-            rootPath = dir.canonicalPath,
+            rootPath = resolvedRootPath,
             safTreeUri = safTreeUri,
             instructions = instructions.trim(),
             defaultTeamId = defaultTeamId,
-            isGitRepo = File(dir, ".git").exists()
+            isGitRepo = runCatching { File(dirObj, ".git").exists() }.getOrDefault(false)
         )
         workspaceDao.upsert(entity)
         orchestrationDao.upsertChatSession(
@@ -449,6 +552,23 @@ class NexaRepository(
             )
         )
         return entity
+    }
+
+    suspend fun updateWorkspaceDirectory(
+        workspace: WorkspaceEntity,
+        newRootPath: String,
+        safTreeUri: String? = workspace.safTreeUri
+    ): WorkspaceEntity {
+        val safeSlug = workspace.name.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-').ifBlank { "workspace" }
+        val normalized = normalizeDirectoryPath(newRootPath, safeSlug)
+        val updated = workspace.copy(
+            rootPath = normalized,
+            safTreeUri = safTreeUri,
+            isGitRepo = runCatching { File(normalized, ".git").exists() }.getOrDefault(workspace.isGitRepo),
+            updatedAt = System.currentTimeMillis()
+        )
+        workspaceDao.upsert(updated)
+        return updated
     }
 
     suspend fun updateWorkspace(workspace: WorkspaceEntity) =
