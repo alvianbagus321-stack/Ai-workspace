@@ -54,6 +54,7 @@ class KeystoreSecretManager(private val context: Context) {
     }
 
     private var ephemeralFallbackToken: String? = null
+    private val ephemeralSecretCache = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     fun getOrCreateBridgeToken(): String {
         val existing = readDecryptedToken()
@@ -88,12 +89,81 @@ class KeystoreSecretManager(private val context: Context) {
     }
 
     fun getRedactedTokenPreview(): String {
-        val token = getOrCreateBridgeToken()
-        return if (token.length >= 8) {
-            "${token.take(4)}••••••••${token.takeLast(4)}"
-        } else {
-            "••••••••"
+        return redactPreview(getOrCreateBridgeToken())
+    }
+
+    fun redactPreview(raw: String): String {
+        val trimmed = raw.trim()
+        return when {
+            trimmed.isEmpty() -> ""
+            trimmed.length >= 10 -> "${trimmed.take(4)}••••${trimmed.takeLast(4)}"
+            trimmed.length >= 4 -> "${trimmed.take(2)}••••"
+            else -> "••••"
         }
+    }
+
+    fun endpointSecretKey(endpointId: String): String {
+        val cleanId = endpointId.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        return "endpoint_api_key_$cleanId"
+    }
+
+    fun saveSecret(secretKey: String, plaintext: String) {
+        val safeName = sanitizeSecretName(secretKey)
+        val trimmed = plaintext.trim()
+        if (trimmed.isEmpty()) {
+            deleteSecret(safeName)
+            return
+        }
+        ephemeralSecretCache[safeName] = trimmed
+        val key = getOrCreateSecretKey()
+        if (key != null) {
+            try {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.ENCRYPT_MODE, key)
+                val encrypted = cipher.doFinal(trimmed.toByteArray(Charsets.UTF_8))
+                val iv = cipher.iv
+                prefs.edit()
+                    .putString("sec_enc_$safeName", Base64.encodeToString(encrypted, Base64.NO_WRAP))
+                    .putString("sec_iv_$safeName", Base64.encodeToString(iv, Base64.NO_WRAP))
+                    .apply()
+            } catch (_: Exception) {
+                // Kept in memory only if Keystore cipher fails on host JVM
+            }
+        }
+    }
+
+    fun getSecret(secretKey: String): String? {
+        val safeName = sanitizeSecretName(secretKey)
+        ephemeralSecretCache[safeName]?.let { return it }
+        val encBase64 = prefs.getString("sec_enc_$safeName", null) ?: return null
+        val ivBase64 = prefs.getString("sec_iv_$safeName", null) ?: return null
+        val key = getOrCreateSecretKey() ?: return null
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            val iv = Base64.decode(ivBase64, Base64.NO_WRAP)
+            val encrypted = Base64.decode(encBase64, Base64.NO_WRAP)
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+            val plain = String(cipher.doFinal(encrypted), Charsets.UTF_8)
+            ephemeralSecretCache[safeName] = plain
+            plain
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun hasSecret(secretKey: String): Boolean = !getSecret(secretKey).isNullOrBlank()
+
+    fun deleteSecret(secretKey: String) {
+        val safeName = sanitizeSecretName(secretKey)
+        ephemeralSecretCache.remove(safeName)
+        prefs.edit()
+            .remove("sec_enc_$safeName")
+            .remove("sec_iv_$safeName")
+            .apply()
+    }
+
+    private fun sanitizeSecretName(raw: String): String {
+        return raw.trim().replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "default_secret" }
     }
 
     private fun readDecryptedToken(): String? {

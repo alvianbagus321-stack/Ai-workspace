@@ -18,6 +18,7 @@ class NexaRepository(
     private val teamAndAgentDao = database.teamAndAgentDao()
     private val orchestrationDao = database.orchestrationDao()
     private val skillAndPromptDao = database.skillAndPromptDao()
+    private val customEndpointDao = database.customEndpointDao()
 
     val activeWorkspaces: Flow<List<WorkspaceEntity>> = workspaceDao.observeActiveWorkspaces()
     val allWorkspaces: Flow<List<WorkspaceEntity>> = workspaceDao.observeAllWorkspaces()
@@ -33,6 +34,7 @@ class NexaRepository(
     val enabledSharedSkills: Flow<List<AgentSkillEntity>> = skillAndPromptDao.observeEnabledSharedSkills()
     val promptInstructions: Flow<List<PromptInstructionEntity>> = skillAndPromptDao.observeAllPromptInstructions()
     val externalTools: Flow<List<ExternalToolEntity>> = skillAndPromptDao.observeAllExternalTools()
+    val customEndpoints: Flow<List<CustomEndpointEntity>> = customEndpointDao.observeAllEndpoints()
 
     fun observeTasksForWorkspace(workspaceId: String) = orchestrationDao.observeTasksForWorkspace(workspaceId)
     fun observeSessionsForWorkspace(workspaceId: String) = orchestrationDao.observeSessionsForWorkspace(workspaceId)
@@ -163,6 +165,25 @@ class NexaRepository(
                 supportsImageInput = false,
                 supportsExternalMcpTools = false,
                 statusNote = "Awaiting user binary path and capability handshake."
+            ),
+            AgentRuntimeEntity(
+                id = "rt_custom_api",
+                runtimeType = RuntimeType.CUSTOM_API.name,
+                displayName = "Custom HTTP API (OpenAI / Anthropic / Gemini)",
+                executableCommand = "https",
+                acpArgs = "REST JSON",
+                detectedVersion = "Direct OkHttp",
+                installed = true,
+                authState = AuthState.AUTHENTICATED.name,
+                authGuidance = "Memanggil endpoint API kustom (OpenAI-compatible, OpenRouter, DeepSeek, Groq, Anthropic, Gemini REST, Ollama) langsung dari Android tanpa perlu Termux bridge.",
+                supportsProfiles = false,
+                multiProfileIsolationVerified = false,
+                protocolType = ProtocolType.NATIVE_API.name,
+                supportsAcp = false,
+                supportsSessionResume = true,
+                supportsImageInput = false,
+                supportsExternalMcpTools = false,
+                statusNote = "Direct HTTP API client — kelola URL & API key di Settings -> Custom AI Endpoints."
             )
         )
         runtimeDao.upsertAll(
@@ -493,6 +514,8 @@ class NexaRepository(
         val expanded = when {
             trimmed == "~" -> "/data/data/com.termux/files/home"
             trimmed.startsWith("~/") -> "/data/data/com.termux/files/home/" + trimmed.removePrefix("~/")
+            trimmed == "/root" -> "/data/data/com.termux/files/usr/var/lib/proot-distro/installed-rootfs/debian/root"
+            trimmed.startsWith("/root/") -> "/data/data/com.termux/files/usr/var/lib/proot-distro/installed-rootfs/debian" + trimmed
             trimmed.startsWith("/sdcard/") -> "/storage/emulated/0/" + trimmed.removePrefix("/sdcard/")
             trimmed == "/sdcard" -> "/storage/emulated/0"
             else -> trimmed
@@ -716,4 +739,30 @@ class NexaRepository(
     suspend fun updateExternalToolProbe(id: String, installed: Boolean, path: String?) =
         skillAndPromptDao.updateExternalToolProbe(id, installed, path)
     suspend fun deleteExternalTool(id: String) = skillAndPromptDao.deleteExternalTool(id)
+
+    suspend fun getRecentMessagesForSession(
+        workspaceId: String,
+        sessionId: String,
+        limit: Int = 16
+    ): List<AgentMessageEntity> =
+        orchestrationDao.getRecentMessagesForSession(workspaceId, sessionId, limit).reversed()
+
+    // Custom HTTP API Endpoints CRUD
+    suspend fun getAllCustomEndpoints(): List<CustomEndpointEntity> = customEndpointDao.getAllEndpoints()
+    suspend fun getCustomEndpointById(id: String): CustomEndpointEntity? = customEndpointDao.getEndpointById(id)
+    suspend fun getDefaultCustomEndpoint(): CustomEndpointEntity? = customEndpointDao.getDefaultEndpoint()
+    suspend fun upsertCustomEndpoint(endpoint: CustomEndpointEntity) {
+        if (endpoint.isDefault) {
+            customEndpointDao.clearAllDefaults()
+        }
+        customEndpointDao.upsertEndpoint(endpoint)
+    }
+
+    suspend fun setDefaultCustomEndpoint(id: String) {
+        val target = customEndpointDao.getEndpointById(id) ?: return
+        customEndpointDao.clearAllDefaults()
+        customEndpointDao.upsertEndpoint(target.copy(isDefault = true, updatedAt = System.currentTimeMillis()))
+    }
+
+    suspend fun deleteCustomEndpoint(id: String) = customEndpointDao.deleteEndpointById(id)
 }

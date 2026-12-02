@@ -22,9 +22,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ArtifactEntity::class,
         AgentSkillEntity::class,
         PromptInstructionEntity::class,
-        ExternalToolEntity::class
+        ExternalToolEntity::class,
+        CustomEndpointEntity::class
     ],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 abstract class NexaDatabase : RoomDatabase() {
@@ -33,6 +34,7 @@ abstract class NexaDatabase : RoomDatabase() {
     abstract fun teamAndAgentDao(): TeamAndAgentDao
     abstract fun orchestrationDao(): OrchestrationDao
     abstract fun skillAndPromptDao(): SkillAndPromptDao
+    abstract fun customEndpointDao(): CustomEndpointDao
 
     companion object {
         @Volatile
@@ -146,6 +148,30 @@ abstract class NexaDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_5_6: Migration = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `custom_endpoints` (
+                        `id` TEXT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `providerFormat` TEXT NOT NULL,
+                        `baseUrl` TEXT NOT NULL,
+                        `defaultModel` TEXT NOT NULL,
+                        `apiKeyPreview` TEXT NOT NULL,
+                        `customHeadersJson` TEXT NOT NULL,
+                        `isDefault` INTEGER NOT NULL,
+                        `enabled` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("ALTER TABLE `agents` ADD COLUMN `customEndpointId` TEXT")
+            }
+        }
+
         fun getInstance(context: Context): NexaDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -153,7 +179,7 @@ abstract class NexaDatabase : RoomDatabase() {
                     NexaDatabase::class.java,
                     "nexa_agent_hub.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                     .fallbackToDestructiveMigration()
                     .build()
                     .also { INSTANCE = it }

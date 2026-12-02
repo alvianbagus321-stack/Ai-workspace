@@ -156,6 +156,9 @@ interface OrchestrationDao {
     @Query("SELECT * FROM agent_messages WHERE workspaceId = :workspaceId AND sessionId = :sessionId ORDER BY timestamp ASC")
     fun observeMessagesForSession(workspaceId: String, sessionId: String): Flow<List<AgentMessageEntity>>
 
+    @Query("SELECT * FROM agent_messages WHERE workspaceId = :workspaceId AND sessionId = :sessionId ORDER BY timestamp DESC LIMIT :limit")
+    suspend fun getRecentMessagesForSession(workspaceId: String, sessionId: String, limit: Int = 20): List<AgentMessageEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertMessage(message: AgentMessageEntity)
 
@@ -291,5 +294,29 @@ interface SkillAndPromptDao {
 
     @Query("DELETE FROM external_tools WHERE id = :id")
     suspend fun deleteExternalTool(id: String)
+}
+
+@Dao
+interface CustomEndpointDao {
+    @Query("SELECT * FROM custom_endpoints ORDER BY isDefault DESC, updatedAt DESC")
+    fun observeAllEndpoints(): Flow<List<CustomEndpointEntity>>
+
+    @Query("SELECT * FROM custom_endpoints ORDER BY isDefault DESC, updatedAt DESC")
+    suspend fun getAllEndpoints(): List<CustomEndpointEntity>
+
+    @Query("SELECT * FROM custom_endpoints WHERE id = :id LIMIT 1")
+    suspend fun getEndpointById(id: String): CustomEndpointEntity?
+
+    @Query("SELECT * FROM custom_endpoints WHERE enabled = 1 ORDER BY isDefault DESC, updatedAt DESC LIMIT 1")
+    suspend fun getDefaultEndpoint(): CustomEndpointEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertEndpoint(endpoint: CustomEndpointEntity)
+
+    @Query("UPDATE custom_endpoints SET isDefault = 0")
+    suspend fun clearAllDefaults()
+
+    @Query("DELETE FROM custom_endpoints WHERE id = :id")
+    suspend fun deleteEndpointById(id: String)
 }
 

@@ -61,6 +61,7 @@ import com.example.core.database.AgentEntity
 import com.example.core.database.AgentRuntimeEntity
 import com.example.core.database.AgentSkillEntity
 import com.example.core.database.AgentTeamEntity
+import com.example.core.database.CustomEndpointEntity
 import com.example.core.database.ExternalToolEntity
 import com.example.core.database.PromptInstructionEntity
 import com.example.core.model.AgentRole
@@ -93,14 +94,19 @@ fun TeamsScreen(
     onCreateTeam: (name: String, description: String, mode: OrchestrationMode, maxConcurrency: Int) -> Unit,
     onDeleteTeam: (AgentTeamEntity) -> Unit,
     onChatWithTeam: (String) -> Unit,
-    onAddAgent: (teamId: String, name: String, role: AgentRole, runtimeId: String, modelLabel: String, permissionMode: DeviceAccessMode) -> Unit,
+    onAddAgent: (teamId: String, name: String, role: AgentRole, runtimeId: String, modelLabel: String, permissionMode: DeviceAccessMode, customEndpointId: String?) -> Unit,
     onRemoveAgent: (String) -> Unit,
     onUpdateTeamMode: (AgentTeamEntity, OrchestrationMode) -> Unit,
     onUpdateAgentRuntime: (AgentEntity, String) -> Unit = { _, _ -> },
+    onUpdateAgentRuntimeAndEndpoint: (AgentEntity, String, String?) -> Unit = { ag, rt, _ -> onUpdateAgentRuntime(ag, rt) },
+    customEndpoints: List<CustomEndpointEntity> = emptyList(),
     discoveredOpenCodeModels: List<String> = emptyList(),
+    discoveredEndpointModels: Map<String, List<String>> = emptyMap(),
+    testingEndpointId: String? = null,
     isScanningModels: Boolean = false,
     onUpdateAgentModel: (AgentEntity, String) -> Unit = { _, _ -> },
     onScanAvailableModels: () -> Unit = {},
+    onTestCustomEndpoint: (String) -> Unit = {},
     onDownloadSkillFromUrl: (url: String, optionalName: String, category: String) -> Unit,
     onCreateCustomSkill: (name: String, category: String, description: String, markdown: String, shared: Boolean) -> Unit,
     onToggleSkillEnabled: (String, Boolean) -> Unit,
@@ -458,8 +464,17 @@ fun TeamsScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Spacer(Modifier.height(2.dp))
+                                val boundEp = if (agent.runtimeId == "rt_custom_api") {
+                                    agent.customEndpointId?.let { eid -> customEndpoints.firstOrNull { it.id == eid } }
+                                        ?: customEndpoints.firstOrNull { it.isDefault }
+                                } else null
+                                val rtSubtitle = when {
+                                    agent.runtimeId == "rt_custom_api" && boundEp != null -> "API: ${boundEp.name}"
+                                    agent.runtimeId == "rt_custom_api" -> "Custom HTTP API"
+                                    else -> rt?.displayName ?: agent.runtimeId
+                                }
                                 Text(
-                                    text = rt?.displayName ?: agent.runtimeId,
+                                    text = rtSubtitle,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
@@ -564,14 +579,22 @@ fun TeamsScreen(
                     ?: "rt_opencode"
             )
         }
+        var selectedEndpointId by remember(customEndpoints) {
+            mutableStateOf(customEndpoints.firstOrNull { it.isDefault }?.id ?: customEndpoints.firstOrNull()?.id)
+        }
         var modelLabel by remember { mutableStateOf("Runtime default") }
         val selectedRuntime = runtimes.firstOrNull { it.id == runtimeId }
+        val isCustomApiSelected = runtimeId == "rt_custom_api"
+        val selectedEndpoint = selectedEndpointId?.let { eid -> customEndpoints.firstOrNull { it.id == eid } }
 
         AlertDialog(
             onDismissRequest = { addAgentTargetTeamId = null },
             title = { Text("Add Agent Instance") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(NexaSpacing.xs)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(NexaSpacing.xs)
+                ) {
                     OutlinedTextField(
                         value = name,
                         onValueChange = { name = it },
@@ -590,9 +613,39 @@ fun TeamsScreen(
                         items(runtimes) { rt ->
                             FilterChip(
                                 selected = rt.id == runtimeId,
-                                onClick = { runtimeId = rt.id },
+                                onClick = {
+                                    runtimeId = rt.id
+                                    if (rt.id == "rt_custom_api" && selectedEndpoint != null && selectedEndpoint.defaultModel.isNotBlank()) {
+                                        modelLabel = selectedEndpoint.defaultModel
+                                    }
+                                },
                                 label = { Text(rt.displayName) }
                             )
+                        }
+                    }
+                    if (isCustomApiSelected) {
+                        Text("Custom HTTP API Endpoint:", style = MaterialTheme.typography.labelLarge)
+                        if (customEndpoints.isEmpty()) {
+                            Text(
+                                text = "Belum ada Custom Endpoint. Tambahkan dulu di Settings -> Custom AI Endpoints.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = nexaColors.warning
+                            )
+                        } else {
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                items(customEndpoints, key = { it.id }) { ep ->
+                                    FilterChip(
+                                        selected = ep.id == selectedEndpointId,
+                                        onClick = {
+                                            selectedEndpointId = ep.id
+                                            if (ep.defaultModel.isNotBlank()) {
+                                                modelLabel = ep.defaultModel
+                                            }
+                                        },
+                                        label = { Text(ep.name) }
+                                    )
+                                }
+                            }
                         }
                     }
                     selectedRuntime?.let { rt ->
@@ -603,11 +656,19 @@ fun TeamsScreen(
                         )
                     }
                     Text("Model AI", style = MaterialTheme.typography.labelLarge)
-                    val addPresets = remember(runtimeId, discoveredOpenCodeModels) {
+                    val epModels = selectedEndpointId?.let { discoveredEndpointModels[it] }.orEmpty()
+                    val addPresets = remember(runtimeId, selectedEndpointId, discoveredOpenCodeModels, epModels) {
                         val isOpenCode = runtimeId.contains("opencode", ignoreCase = true)
                         buildList {
                             add("Runtime default")
-                            if (isOpenCode) {
+                            if (isCustomApiSelected) {
+                                selectedEndpoint?.defaultModel?.takeIf { it.isNotBlank() }?.let { add(it) }
+                                addAll(epModels)
+                                add("gpt-4o")
+                                add("claude-sonnet-4-5")
+                                add("gemini-2.5-pro")
+                                add("deepseek-chat")
+                            } else if (isOpenCode) {
                                 addAll(discoveredOpenCodeModels)
                                 add("opencode/big-pickle")
                                 add("gemini-2.5-pro")
@@ -644,7 +705,15 @@ fun TeamsScreen(
             confirmButton = {
                 Button(onClick = {
                     if (name.isNotBlank() && runtimeId.isNotBlank()) {
-                        onAddAgent(targetTeamId, name, role, runtimeId, modelLabel, DeviceAccessMode.WORKSPACE_ONLY)
+                        onAddAgent(
+                            targetTeamId,
+                            name,
+                            role,
+                            runtimeId,
+                            modelLabel,
+                            DeviceAccessMode.WORKSPACE_ONLY,
+                            if (isCustomApiSelected) selectedEndpointId else null
+                        )
                         addAgentTargetTeamId = null
                     }
                 }) { Text("Add Agent") }
@@ -657,12 +726,25 @@ fun TeamsScreen(
 
     inspectedAgent?.let { agent ->
         val rt = runtimes.firstOrNull { it.id == agent.runtimeId }
-        var modelDraft by remember(agent.id, agent.modelLabel) { mutableStateOf(agent.modelLabel) }
+        var modelDraft by remember(agent.id, agent.modelLabel, agent.customEndpointId) { mutableStateOf(agent.modelLabel) }
         val isOpenCodeAgent = agent.runtimeId.contains("opencode", ignoreCase = true)
-        val modelPresets = remember(agent.runtimeId, discoveredOpenCodeModels) {
+        val isCustomApiAgent = agent.runtimeId == "rt_custom_api"
+        val boundEndpointId = agent.customEndpointId
+            ?: customEndpoints.firstOrNull { it.isDefault }?.id
+            ?: customEndpoints.firstOrNull()?.id
+        val boundEndpoint = boundEndpointId?.let { eid -> customEndpoints.firstOrNull { it.id == eid } }
+        val epModels = boundEndpointId?.let { discoveredEndpointModels[it] }.orEmpty()
+        val modelPresets = remember(agent.runtimeId, boundEndpointId, discoveredOpenCodeModels, epModels) {
             buildList {
                 add("Runtime default")
-                if (isOpenCodeAgent) {
+                if (isCustomApiAgent) {
+                    boundEndpoint?.defaultModel?.takeIf { it.isNotBlank() }?.let { add(it) }
+                    addAll(epModels)
+                    add("gpt-4o")
+                    add("claude-sonnet-4-5")
+                    add("gemini-2.5-pro")
+                    add("deepseek-chat")
+                } else if (isOpenCodeAgent) {
                     addAll(discoveredOpenCodeModels)
                     add("opencode/big-pickle")
                     add("gemini-2.5-pro")
@@ -711,7 +793,7 @@ fun TeamsScreen(
                 }
 
                 Text(
-                    text = "Pilih CLI Runtime Agent",
+                    text = "Pilih Runtime Agent (CLI atau Custom API)",
                     style = MaterialTheme.typography.labelLarge
                 )
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -719,11 +801,67 @@ fun TeamsScreen(
                         FilterChip(
                             selected = candidateRt.id == agent.runtimeId,
                             onClick = {
-                                onUpdateAgentRuntime(agent, candidateRt.id)
-                                inspectedAgent = agent.copy(runtimeId = candidateRt.id)
+                                val nextEpId = if (candidateRt.id == "rt_custom_api") boundEndpointId else null
+                                onUpdateAgentRuntimeAndEndpoint(agent, candidateRt.id, nextEpId)
+                                inspectedAgent = agent.copy(runtimeId = candidateRt.id, customEndpointId = nextEpId)
                             },
                             label = { Text(candidateRt.displayName) }
                         )
+                    }
+                }
+
+                if (isCustomApiAgent) {
+                    Text(
+                        text = "Pilih Custom HTTP API Endpoint:",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    if (customEndpoints.isEmpty()) {
+                        Text(
+                            text = "Belum ada Custom Endpoint. Tambahkan di Settings -> Custom AI Endpoints.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = nexaColors.warning
+                        )
+                    } else {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(customEndpoints, key = { it.id }) { ep ->
+                                FilterChip(
+                                    selected = ep.id == boundEndpointId,
+                                    onClick = {
+                                        onUpdateAgentRuntimeAndEndpoint(agent, "rt_custom_api", ep.id)
+                                        val nextModel = ep.defaultModel.ifBlank { agent.modelLabel }
+                                        inspectedAgent = agent.copy(
+                                            runtimeId = "rt_custom_api",
+                                            customEndpointId = ep.id,
+                                            modelLabel = nextModel
+                                        )
+                                        modelDraft = nextModel
+                                    },
+                                    label = { Text(ep.name) }
+                                )
+                            }
+                        }
+                        if (boundEndpointId != null) {
+                            OutlinedButton(
+                                onClick = { onTestCustomEndpoint(boundEndpointId) },
+                                enabled = testingEndpointId == null,
+                                shape = RoundedCornerShape(NexaRadius.pill),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .defaultMinSize(minHeight = NexaTouchTarget.minSize)
+                                    .testTag("teams_fetch_endpoint_models_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Refresh,
+                                    contentDescription = "Ambil daftar model endpoint",
+                                    modifier = Modifier.size(NexaIconSize.sm)
+                                )
+                                Spacer(Modifier.width(NexaSpacing.xs))
+                                Text(
+                                    if (testingEndpointId == boundEndpointId) "Mengambil model dari endpoint..."
+                                    else "Ambil Daftar Model Endpoint (${epModels.size})"
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -793,6 +931,10 @@ fun TeamsScreen(
 
                 PrecisionSectionGroup {
                     AgentDetailKvRow("Runtime", rt?.displayName ?: agent.runtimeId)
+                    if (isCustomApiAgent && boundEndpoint != null) {
+                        PrecisionHairlineDivider()
+                        AgentDetailKvRow("Custom Endpoint", "${boundEndpoint.name} (${boundEndpoint.providerFormat}) · ${boundEndpoint.baseUrl}")
+                    }
                     PrecisionHairlineDivider()
                     AgentDetailKvRow("Protocol", "${rt?.protocolType ?: "ACP"} (${rt?.executableCommand.orEmpty()} ${rt?.acpArgs.orEmpty()}".trim() + ")")
                     PrecisionHairlineDivider()

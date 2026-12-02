@@ -81,6 +81,7 @@ data class AgentEntity(
     val modelLabel: String = "Runtime default",
     val instructions: String = "",
     val permissionMode: String = "WORKSPACE_ONLY", // DeviceAccessMode.name
+    val customEndpointId: String? = null,
     val status: String = "IDLE", // AgentStatus.name
     val currentTaskId: String? = null,
     val sessionId: String? = null,
@@ -262,6 +263,21 @@ data class ExternalToolEntity(
     val detectedPath: String? = null,
     val installedByAgent: String? = null,
     val sharedWithAllAgents: Boolean = true,
+    val enabled: Boolean = true,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "custom_endpoints")
+data class CustomEndpointEntity(
+    @PrimaryKey val id: String,
+    val name: String,
+    val providerFormat: String = "OPENAI_COMPATIBLE", // ApiProviderFormat.name
+    val baseUrl: String,
+    val defaultModel: String = "",
+    val apiKeyPreview: String = "",
+    val customHeadersJson: String = "{}",
+    val isDefault: Boolean = false,
     val enabled: Boolean = true,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()

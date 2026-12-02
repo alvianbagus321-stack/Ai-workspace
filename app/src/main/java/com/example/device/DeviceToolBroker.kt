@@ -18,8 +18,11 @@ import com.example.core.model.ToolCallRequest
 import com.example.core.model.ToolCallResult
 import com.example.core.model.ToolCallStatus
 import com.example.core.model.VerificationResult
+import com.example.core.security.KeystoreSecretManager
 import com.example.core.security.SensitiveContentDetector
 import com.example.core.security.WorkspacePathGuard
+import com.example.execution.api.ApiChatMessage
+import com.example.execution.api.CustomApiEndpointClient
 import com.example.execution.elevated.ElevatedBridgeManager
 import com.example.execution.termux.TermuxBridgeClient
 import com.example.execution.termux.TermuxEnvironmentDetector
@@ -47,11 +50,16 @@ class DeviceToolBroker(
     private val termuxDetector: TermuxEnvironmentDetector,
     private val termuxBridgeClient: TermuxBridgeClient,
     private val skillRepositoryManager: SkillRepositoryManager,
-    private val elevatedBridgeManager: ElevatedBridgeManager
+    private val elevatedBridgeManager: ElevatedBridgeManager,
+    private val secretManager: KeystoreSecretManager = KeystoreSecretManager(context),
+    private val customApiClient: CustomApiEndpointClient = CustomApiEndpointClient()
 ) {
     private val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
     private val mapAdapter = moshi.adapter<Map<String, String>>(
         Types.newParameterizedType(Map::class.java, String::class.java, String::class.java)
+    )
+    private val apiChatListAdapter = moshi.adapter<List<ApiChatMessage>>(
+        Types.newParameterizedType(List::class.java, ApiChatMessage::class.java)
     )
 
     private val idempotencyCache = ConcurrentHashMap<String, ToolCallResult>()
@@ -279,311 +287,428 @@ class DeviceToolBroker(
             "runtime.invoke_ai_agent" -> {
                 val rawPrompt = request.arguments["prompt"].orEmpty().trim()
                 val requestedRuntimeId = request.arguments["runtimeId"].orEmpty().trim()
-                val health = termuxBridgeClient.lastHealthSnapshot?.takeIf { it.connected }
-                    ?: termuxBridgeClient.probeHealth(bridgePort)
+                val agentEntity = runCatching { repository.getAgentById(request.agentId) }.getOrNull()
+                val effectiveRuntimeId = agentEntity?.runtimeId?.takeIf { it.isNotBlank() }
+                    ?: requestedRuntimeId.ifBlank { "rt_antigravity_cli" }
+                val requestedEndpointId = request.arguments["customEndpointId"]?.trim().orEmpty()
+                    .ifBlank { agentEntity?.customEndpointId?.trim().orEmpty() }
+                val useCustomApi = effectiveRuntimeId == "rt_custom_api" || requestedEndpointId.isNotBlank()
 
-                if (!health.connected) {
-                    ToolCallResult(
-                        toolCallId = request.toolCallId,
-                        toolId = request.toolId,
-                        status = ToolCallStatus.FAILED,
-                        humanReadableSummary = "Termux Loopback Bridge belum aktif di 127.0.0.1:$bridgePort. Jalankan `bash ~/.nexa-bridge/start.sh` di Termux lalu coba lagi.",
-                        errorCode = "BRIDGE_OFFLINE",
-                        durationMs = System.currentTimeMillis() - started,
-                        verificationResult = VerificationResult(false, "Termux bridge offline on 127.0.0.1:$bridgePort")
-                    )
+                val files = workspaceFileManager.listFiles(workspaceRootPath, "").getOrDefault(emptyList())
+                val fileNames = files.take(25).joinToString(", ") {
+                    if (it.isDirectory) "${it.relativePath}/" else it.relativePath
+                }
+                val lowerPrompt = rawPrompt.lowercase()
+                val wantsProjectFiles = lowerPrompt.contains("readme") ||
+                    lowerPrompt.contains("project") ||
+                    lowerPrompt.contains("workspace") ||
+                    lowerPrompt.contains("file") ||
+                    lowerPrompt.contains("baca") ||
+                    lowerPrompt.contains("analisis") ||
+                    lowerPrompt.contains("kode") ||
+                    lowerPrompt.contains("code")
+                val matchedFilesContent = files
+                    .filter { node ->
+                        !node.isDirectory && (
+                            rawPrompt.contains(node.name, ignoreCase = true) ||
+                                (wantsProjectFiles && node.name.equals("README.md", ignoreCase = true))
+                            )
+                    }
+                    .take(2)
+                    .mapNotNull { node ->
+                        workspaceFileManager.readFile(workspaceRootPath, node.relativePath).getOrNull()?.let { content ->
+                            "--- File: ${node.relativePath} ---\n${content.take(2500)}"
+                        }
+                    }
+                    .joinToString("\n\n")
+
+                val contextualPrompt = buildString {
+                    if (wantsProjectFiles || matchedFilesContent.isNotBlank()) {
+                        appendLine("[Workspace Files: ${fileNames.ifBlank { "empty" }}]")
+                        if (matchedFilesContent.isNotBlank()) {
+                            appendLine(matchedFilesContent)
+                        }
+                        appendLine()
+                    }
+                    append(rawPrompt)
+                }
+
+                val explicitSystemPrompt = request.arguments["systemPrompt"].orEmpty().trim()
+                val effectiveSystemPrompt = explicitSystemPrompt.ifBlank {
+                    buildString {
+                        val roleLabel = agentEntity?.role ?: request.arguments["agentRole"] ?: "AGENT"
+                        appendLine("You are ${request.agentName} (role: $roleLabel) in Nexa Agent Hub.")
+                        agentEntity?.instructions?.takeIf { it.isNotBlank() }?.let {
+                            appendLine("Role Instructions: $it")
+                        }
+                        append("Workspace Directory: $workspaceRootPath")
+                    }
+                }
+                val historyJson = request.arguments["conversationContext"].orEmpty().trim()
+                val historyMessages = if (historyJson.isNotBlank()) {
+                    runCatching { apiChatListAdapter.fromJson(historyJson) }.getOrNull().orEmpty()
                 } else {
-                    val files = workspaceFileManager.listFiles(workspaceRootPath, "").getOrDefault(emptyList())
-                    val fileNames = files.take(25).joinToString(", ") {
-                        if (it.isDirectory) "${it.relativePath}/" else it.relativePath
-                    }
-                    val lowerPrompt = rawPrompt.lowercase()
-                    val wantsProjectFiles = lowerPrompt.contains("readme") ||
-                        lowerPrompt.contains("project") ||
-                        lowerPrompt.contains("workspace") ||
-                        lowerPrompt.contains("file") ||
-                        lowerPrompt.contains("baca") ||
-                        lowerPrompt.contains("analisis")
-                    val matchedFilesContent = files
-                        .filter { node ->
-                            !node.isDirectory && (
-                                rawPrompt.contains(node.name, ignoreCase = true) ||
-                                    (wantsProjectFiles && node.name.equals("README.md", ignoreCase = true))
-                                )
-                        }
-                        .take(2)
-                        .mapNotNull { node ->
-                            workspaceFileManager.readFile(workspaceRootPath, node.relativePath).getOrNull()?.let { content ->
-                                "--- File: ${node.relativePath} ---\n${content.take(2500)}"
-                            }
-                        }
-                        .joinToString("\n\n")
+                    emptyList()
+                }
 
-                    val contextualPrompt = buildString {
-                        if (wantsProjectFiles || matchedFilesContent.isNotBlank()) {
-                            appendLine("[Workspace Files: ${fileNames.ifBlank { "empty" }}]")
-                            if (matchedFilesContent.isNotBlank()) {
-                                appendLine(matchedFilesContent)
-                            }
-                            appendLine()
-                        }
-                        append(rawPrompt)
-                    }
+                val rawModelCandidate = request.arguments["model"]?.trim().orEmpty()
+                    .ifBlank { agentEntity?.modelLabel?.trim().orEmpty() }
+                val configuredModel = rawModelCandidate.takeIf { candidate ->
+                    candidate.isNotBlank() &&
+                        !candidate.contains(" ") &&
+                        !candidate.contains("(") &&
+                        !candidate.equals("default", ignoreCase = true) &&
+                        !candidate.equals("auto", ignoreCase = true) &&
+                        !candidate.equals("Runtime default", ignoreCase = true)
+                }.orEmpty()
 
-                    val agentEntity = runCatching { repository.getAgentById(request.agentId) }.getOrNull()
-                    val effectiveRuntimeId = agentEntity?.runtimeId?.takeIf { it.isNotBlank() }
-                        ?: requestedRuntimeId.ifBlank { "rt_antigravity_cli" }
-                    val isOpenCode = effectiveRuntimeId.contains("opencode", ignoreCase = true)
-                    val agyMode = when (effectiveRuntimeId) {
-                        "rt_antigravity_agyd" -> "agyd"
-                        "rt_antigravity_debian" -> "debian"
-                        "rt_antigravity_termux" -> "termux"
-                        else -> "auto"
-                    }
-                    val rawModelCandidate = request.arguments["model"]?.trim().orEmpty()
-                        .ifBlank { agentEntity?.modelLabel?.trim().orEmpty() }
-                    val configuredModel = rawModelCandidate.takeIf { candidate ->
-                        candidate.isNotBlank() &&
-                            !candidate.contains(" ") &&
-                            !candidate.contains("(") &&
-                            !candidate.equals("default", ignoreCase = true) &&
-                            !candidate.equals("auto", ignoreCase = true)
-                    }.orEmpty()
-                    val chosenRuntime = when {
-                        isOpenCode -> "opencode (debian)"
-                        agyMode == "agyd" -> "agyd"
-                        agyMode == "debian" -> "agy (debian)"
-                        agyMode == "termux" -> "agy (termux)"
-                        else -> "agyd / agy"
-                    } + if (configuredModel.isNotBlank()) " · $configuredModel" else ""
-
-                    val ansiRegex = Regex("\u001B\\[[;?0-9]*[a-zA-Z]")
-                    val cleanAgentSlug = request.agentId.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').take(12).ifBlank { "agent" }
-                    val agentTermSessionId = "term_${cleanAgentSlug}_${request.toolCallId.takeLast(6)}"
-
-                    val runnerScript = if (isOpenCode) {
-                        // OpenCode: wajib dijalankan di dalam distro debian dengan command opencode
-                        """
-                        PROMPT="${'$'}1"
-                        TARGET_DIR="${'$'}2"
-                        MODEL="${'$'}4"
-                        if ! command -v proot-distro >/dev/null 2>&1; then
-                          echo "proot-distro tidak ditemukan di Termux. OpenCode wajib dijalankan di dalam distro debian." >&2
-                          exit 127
-                        fi
-                        proot-distro login debian --shared-tmp -- bash -lc '
-                          PROMPT="${'$'}1"
-                          TARGET_DIR="${'$'}2"
-                          MODEL="${'$'}3"
-                          [ -f /root/.bashrc ] && . /root/.bashrc >/dev/null 2>&1 || true
-                          [ -f /root/.profile ] && . /root/.profile >/dev/null 2>&1 || true
-                          if [ -n "${'$'}TARGET_DIR" ] && [ -d "${'$'}TARGET_DIR" ]; then
-                            cd "${'$'}TARGET_DIR" 2>/dev/null || true
-                          fi
-                          export PATH="/root/.opencode/bin:/root/.local/bin:/root/.bun/bin:/root/.npm-global/bin:/root/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${'$'}PATH"
-                          for EXTRA_D in /root/.nvm/versions/node/*/bin /home/*/.opencode/bin /home/*/.local/bin /home/*/.bun/bin; do
-                            [ -d "${'$'}EXTRA_D" ] && PATH="${'$'}EXTRA_D:${'$'}PATH"
-                          done
-                          if [ -n "${'$'}MODEL" ]; then
-                            opencode run -m "${'$'}MODEL" "${'$'}PROMPT" </dev/null
-                            RC=${'$'}?
-                            if [ ${'$'}RC -ne 0 ]; then
-                              opencode -m "${'$'}MODEL" -p "${'$'}PROMPT" </dev/null
-                              RC=${'$'}?
-                            fi
-                          else
-                            opencode run "${'$'}PROMPT" </dev/null
-                            RC=${'$'}?
-                            if [ ${'$'}RC -ne 0 ]; then
-                              opencode -p "${'$'}PROMPT" </dev/null
-                              RC=${'$'}?
-                            fi
-                          fi
-                          exit ${'$'}RC
-                        ' nexa-opencode "${'$'}PROMPT" "${'$'}TARGET_DIR" "${'$'}MODEL"
-                        exit ${'$'}?
-                        """.trimIndent()
+                if (useCustomApi) {
+                    val endpoint = if (requestedEndpointId.isNotBlank()) {
+                        repository.getCustomEndpointById(requestedEndpointId)
                     } else {
-                        // Antigravity: 3 cara eksekusi (1: agyd, 2: agy di dalam distro debian, 3: agy di Termux)
-                        """
-                        PROMPT="${'$'}1"
-                        TARGET_DIR="${'$'}2"
-                        MODE="${'$'}3"
-                        MODEL="${'$'}4"
-                        if [ -n "${'$'}TARGET_DIR" ] && [ -d "${'$'}TARGET_DIR" ]; then
-                          cd "${'$'}TARGET_DIR" 2>/dev/null || true
-                        fi
-                        export PATH="${'$'}HOME/.local/bin:${'$'}HOME/bin:${'$'}HOME/.antigravity/bin:${'$'}HOME/.agy/bin:/data/data/com.termux/files/usr/bin:${'$'}PATH"
-
-                        # 1) Script 'agyd' (otomatis login debian & buka agy)
-                        run_agyd() {
-                          AGYD_BIN=$(command -v agyd 2>/dev/null || true)
-                          if [ -z "${'$'}AGYD_BIN" ]; then
-                            for CAND in "${'$'}HOME/agyd" "${'$'}HOME/bin/agyd" "${'$'}HOME/.local/bin/agyd" "/data/data/com.termux/files/usr/bin/agyd"; do
-                              if [ -f "${'$'}CAND" ]; then AGYD_BIN="${'$'}CAND"; break; fi
-                            done
-                          fi
-                          [ -n "${'$'}AGYD_BIN" ] || return 127
-                          if grep -qE '\${'$'}@|\${'$'}\*|\${'$'}1' "${'$'}AGYD_BIN" 2>/dev/null; then
-                            if [ -n "${'$'}MODEL" ]; then
-                              OUT=$("${'$'}AGYD_BIN" -m "${'$'}MODEL" -p "${'$'}PROMPT" </dev/null 2>&1)
-                              RC=${'$'}?
-                            else
-                              OUT=$("${'$'}AGYD_BIN" -p "${'$'}PROMPT" </dev/null 2>&1)
-                              RC=${'$'}?
-                            fi
-                          elif grep -q 'proot-distro' "${'$'}AGYD_BIN" 2>/dev/null && grep -q 'agy' "${'$'}AGYD_BIN" 2>/dev/null; then
-                            MOD_SCRIPT=$(sed 's/\bagy\b/agy "\\${'$'}@"/' "${'$'}AGYD_BIN" 2>/dev/null)
-                            if [ -n "${'$'}MODEL" ]; then
-                              OUT=$(sh -c "${'$'}MOD_SCRIPT" nexa-agyd -m "${'$'}MODEL" -p "${'$'}PROMPT" </dev/null 2>&1)
-                              RC=${'$'}?
-                            else
-                              OUT=$(sh -c "${'$'}MOD_SCRIPT" nexa-agyd -p "${'$'}PROMPT" </dev/null 2>&1)
-                              RC=${'$'}?
-                            fi
-                          else
-                            if [ -n "${'$'}MODEL" ]; then
-                              OUT=$("${'$'}AGYD_BIN" -m "${'$'}MODEL" -p "${'$'}PROMPT" </dev/null 2>&1)
-                              RC=${'$'}?
-                            else
-                              OUT=$("${'$'}AGYD_BIN" -p "${'$'}PROMPT" </dev/null 2>&1)
-                              RC=${'$'}?
-                            fi
-                          fi
-                          if printf "%s" "${'$'}OUT" | grep -q "agy-termux"; then
-                            return 1
-                          fi
-                          printf "%s\n" "${'$'}OUT"
-                          return ${'$'}RC
-                        }
-
-                        # 2) 'agy' di dalam distro debian (proot-distro login debian)
-                        run_agy_debian() {
-                          command -v proot-distro >/dev/null 2>&1 || return 127
-                          proot-distro login debian --shared-tmp -- bash -lc '
-                            PROMPT="${'$'}1"
-                            TARGET_DIR="${'$'}2"
-                            MODEL="${'$'}3"
-                            [ -f /root/.bashrc ] && . /root/.bashrc >/dev/null 2>&1 || true
-                            [ -f /root/.profile ] && . /root/.profile >/dev/null 2>&1 || true
-                            if [ -n "${'$'}TARGET_DIR" ] && [ -d "${'$'}TARGET_DIR" ]; then
-                              cd "${'$'}TARGET_DIR" 2>/dev/null || true
-                            fi
-                            CLEAN_PATH="/root/.antigravity/bin:/root/.agy/bin:/root/.local/bin:/root/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-                            for EXTRA_D in /root/.nvm/versions/node/*/bin /root/.bun/bin /root/.npm-global/bin; do
-                              [ -d "${'$'}EXTRA_D" ] && CLEAN_PATH="${'$'}EXTRA_D:${'$'}CLEAN_PATH"
-                            done
-                            export PATH="${'$'}CLEAN_PATH"
-                            command -v agy >/dev/null 2>&1 || exit 127
-                            if [ -n "${'$'}MODEL" ]; then
-                              agy -m "${'$'}MODEL" -p "${'$'}PROMPT" </dev/null
-                            else
-                              agy -p "${'$'}PROMPT" </dev/null
-                            fi
-                          ' nexa-agy-debian "${'$'}PROMPT" "${'$'}TARGET_DIR" "${'$'}MODEL"
-                          return ${'$'}?
-                        }
-
-                        # 3) 'agy' langsung di Termux
-                        run_agy_termux() {
-                          HOST_AGY=$(command -v agy 2>/dev/null || true)
-                          [ -n "${'$'}HOST_AGY" ] || return 127
-                          unset PROOT_TMP_DIR PROOT_ROOTFS PROOT_L2S_DIR
-                          if [ -n "${'$'}MODEL" ]; then
-                            "${'$'}HOST_AGY" -m "${'$'}MODEL" -p "${'$'}PROMPT" </dev/null
-                          else
-                            "${'$'}HOST_AGY" -p "${'$'}PROMPT" </dev/null
-                          fi
-                          return ${'$'}?
-                        }
-
-                        case "${'$'}MODE" in
-                          agyd)
-                            run_agyd || run_agy_debian || run_agy_termux
-                            exit ${'$'}?
-                            ;;
-                          debian)
-                            run_agy_debian || run_agyd || run_agy_termux
-                            exit ${'$'}?
-                            ;;
-                          termux)
-                            run_agy_termux || run_agyd || run_agy_debian
-                            exit ${'$'}?
-                            ;;
-                          *)
-                            run_agyd && exit 0
-                            run_agy_debian && exit 0
-                            run_agy_termux && exit 0
-                            ;;
-                        esac
-
-                        echo "Gagal menjalankan Antigravity: pastikan 'agyd', 'agy' di dalam distro debian, atau 'agy' di Termux sudah terpasang." >&2
-                        exit 127
-                        """.trimIndent()
+                        repository.getDefaultCustomEndpoint()
                     }
-
-                    val lastExec = termuxBridgeClient.executeCommand(
-                        port = bridgePort,
-                        args = listOf("sh", "-c", runnerScript, "nexa-ai", contextualPrompt, workspaceRootPath, agyMode, configuredModel),
-                        workingDir = workspaceRootPath,
-                        timeoutSec = 100,
-                        linuxMode = linuxMode,
-                        agentId = request.agentId,
-                        agentName = request.agentName,
-                        terminalSessionId = agentTermSessionId
-                    )
-
-                    val cleanOut = lastExec.stdout.replace(ansiRegex, "").trim()
-                    val cleanErr = lastExec.stderr.replace(ansiRegex, "").trim()
-                    val runtimeProbe = if (isOpenCode) health.opencode else health.agy
-                    val envUsed = runtimeProbe.distro?.takeIf { it.isNotBlank() } ?: linuxMode.label
-
-                    if (lastExec.success || (cleanOut.isNotBlank() && !cleanOut.contains("[agy-termux] This standalone port"))) {
-                        val replyText = cleanOut.ifBlank { cleanErr.ifBlank { "Perintah selesai dieksekusi oleh $chosenRuntime." } }
-                        ToolCallResult(
-                            toolCallId = request.toolCallId,
-                            toolId = request.toolId,
-                            status = ToolCallStatus.SUCCEEDED,
-                            structuredOutput = mapOf(
-                                "aiResponse" to replyText,
-                                "runtimeUsed" to chosenRuntime,
-                                "environment" to envUsed,
-                                "terminalSessionId" to lastExec.terminalSessionId
-                            ),
-                            humanReadableSummary = replyText,
-                            exitCode = lastExec.exitCode,
-                            durationMs = lastExec.durationMs,
-                            verificationResult = VerificationResult(true, "Executed via $chosenRuntime ($envUsed · session ${lastExec.terminalSessionId})")
-                        )
-                    } else {
-                        val combinedErr = listOf(cleanOut, cleanErr).filter { it.isNotBlank() }.joinToString("\n")
-                        val diagnosticMsg = buildString {
-                            append("Gagal menjalankan AI CLI `$chosenRuntime` di $envUsed [Sesi ${lastExec.terminalSessionId}] (exit ${lastExec.exitCode}). ")
-                            if (combinedErr.isNotBlank()) {
-                                append("\nOutput CLI: ${combinedErr.take(500)}")
-                            } else if (isOpenCode) {
-                                append("Pastikan `opencode` sudah terpasang dan dikonfigurasi di Termux atau `proot-distro login debian`.")
-                            } else {
-                                append("Pastikan `agyd` atau `agy` sudah terpasang dan sudah login di `proot-distro login debian` atau Termux.")
-                            }
-                        }
+                    if (endpoint == null || !endpoint.enabled) {
                         ToolCallResult(
                             toolCallId = request.toolCallId,
                             toolId = request.toolId,
                             status = ToolCallStatus.FAILED,
-                            structuredOutput = mapOf(
-                                "runtimeUsed" to chosenRuntime,
-                                "environment" to envUsed,
-                                "stderr" to combinedErr,
-                                "terminalSessionId" to lastExec.terminalSessionId
-                            ),
-                            humanReadableSummary = diagnosticMsg,
-                            exitCode = lastExec.exitCode,
-                            durationMs = lastExec.durationMs,
-                            errorCode = "AI_CLI_EXEC_FAILED",
-                            diagnostics = combinedErr,
-                            verificationResult = VerificationResult(false, "CLI exited with ${lastExec.exitCode} in ${lastExec.terminalSessionId}")
+                            humanReadableSummary = "Custom HTTP API endpoint belum dikonfigurasi atau nonaktif untuk '${request.agentName}'. Buka Settings -> Custom AI Endpoints untuk menambahkan endpoint & API Key.",
+                            errorCode = "CUSTOM_ENDPOINT_NOT_CONFIGURED",
+                            durationMs = System.currentTimeMillis() - started,
+                            verificationResult = VerificationResult(false, "No enabled CustomEndpointEntity configured")
                         )
+                    } else {
+                        val apiKey = secretManager.getSecret(secretManager.endpointSecretKey(endpoint.id))
+                        val apiRes = customApiClient.sendChatCompletion(
+                            endpoint = endpoint,
+                            apiKey = apiKey,
+                            systemPrompt = effectiveSystemPrompt,
+                            historyMessages = historyMessages,
+                            userPrompt = contextualPrompt,
+                            overrideModel = configuredModel.ifBlank { null }
+                        )
+                        if (apiRes.isSuccess) {
+                            val completion = apiRes.getOrThrow()
+                            val runtimeBadge = "${endpoint.name} · ${completion.modelUsed}"
+                            ToolCallResult(
+                                toolCallId = request.toolCallId,
+                                toolId = request.toolId,
+                                status = ToolCallStatus.SUCCEEDED,
+                                structuredOutput = buildMap {
+                                    put("aiResponse", completion.content)
+                                    put("runtimeUsed", runtimeBadge)
+                                    put("environment", "HTTP API (${endpoint.providerFormat})")
+                                    put("endpointId", endpoint.id)
+                                    put("modelUsed", completion.modelUsed)
+                                    put("terminalSessionId", "api_${endpoint.id.takeLast(6)}")
+                                    if (completion.usageSummary.isNotBlank()) {
+                                        put("usage", completion.usageSummary)
+                                    }
+                                },
+                                humanReadableSummary = completion.content,
+                                exitCode = 0,
+                                durationMs = completion.latencyMs,
+                                verificationResult = VerificationResult(
+                                    true,
+                                    "Executed via $runtimeBadge (${completion.latencyMs}ms${if (completion.usageSummary.isNotBlank()) " · ${completion.usageSummary}" else ""})"
+                                )
+                            )
+                        } else {
+                            val errMsg = apiRes.exceptionOrNull()?.message ?: "Custom API request failed"
+                            ToolCallResult(
+                                toolCallId = request.toolCallId,
+                                toolId = request.toolId,
+                                status = ToolCallStatus.FAILED,
+                                structuredOutput = mapOf(
+                                    "runtimeUsed" to endpoint.name,
+                                    "environment" to "HTTP API (${endpoint.providerFormat})",
+                                    "error" to errMsg
+                                ),
+                                humanReadableSummary = errMsg,
+                                exitCode = -1,
+                                durationMs = System.currentTimeMillis() - started,
+                                errorCode = "CUSTOM_API_CALL_FAILED",
+                                diagnostics = errMsg,
+                                verificationResult = VerificationResult(false, errMsg)
+                            )
+                        }
+                    }
+                } else {
+                    val health = termuxBridgeClient.lastHealthSnapshot?.takeIf { it.connected }
+                        ?: termuxBridgeClient.probeHealth(bridgePort)
+
+                    if (!health.connected) {
+                        ToolCallResult(
+                            toolCallId = request.toolCallId,
+                            toolId = request.toolId,
+                            status = ToolCallStatus.FAILED,
+                            humanReadableSummary = "Termux Loopback Bridge belum aktif di 127.0.0.1:$bridgePort. Jalankan `bash ~/.nexa-bridge/start.sh` di Termux, atau pilih runtime Custom HTTP API di Teams/Chat.",
+                            errorCode = "BRIDGE_OFFLINE",
+                            durationMs = System.currentTimeMillis() - started,
+                            verificationResult = VerificationResult(false, "Termux bridge offline on 127.0.0.1:$bridgePort")
+                        )
+                    } else {
+                        val cliPromptWithSystemAndHistory = buildString {
+                            if (effectiveSystemPrompt.isNotBlank()) {
+                                appendLine("[SYSTEM INSTRUCTIONS]")
+                                appendLine(effectiveSystemPrompt.take(5000))
+                                appendLine()
+                            }
+                            if (historyMessages.isNotEmpty()) {
+                                appendLine("[RECENT CONVERSATION HISTORY]")
+                                historyMessages.takeLast(6).forEach { msg ->
+                                    appendLine("${msg.role.uppercase()}: ${msg.content.take(500)}")
+                                }
+                                appendLine()
+                            }
+                            appendLine("[CURRENT TASK / USER MESSAGE]")
+                            append(contextualPrompt)
+                        }
+
+                        val isOpenCode = effectiveRuntimeId.contains("opencode", ignoreCase = true)
+                        val agyMode = when (effectiveRuntimeId) {
+                            "rt_antigravity_agyd" -> "agyd"
+                            "rt_antigravity_debian" -> "debian"
+                            "rt_antigravity_termux" -> "termux"
+                            else -> "auto"
+                        }
+                        val chosenRuntime = when {
+                            isOpenCode -> "opencode (debian)"
+                            agyMode == "agyd" -> "agyd"
+                            agyMode == "debian" -> "agy (debian)"
+                            agyMode == "termux" -> "agy (termux)"
+                            else -> "agyd / agy"
+                        } + if (configuredModel.isNotBlank()) " · $configuredModel" else ""
+
+                        val ansiRegex = Regex("\u001B\\[[;?0-9]*[a-zA-Z]")
+                        val cleanAgentSlug = request.agentId.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').take(12).ifBlank { "agent" }
+                        val agentTermSessionId = "term_${cleanAgentSlug}_${request.toolCallId.takeLast(6)}"
+
+                        val runnerScript = if (isOpenCode) {
+                            // OpenCode: wajib dijalankan di dalam distro debian dengan command opencode
+                            """
+                            PROMPT="${'$'}1"
+                            TARGET_DIR="${'$'}2"
+                            MODEL="${'$'}4"
+                            if ! command -v proot-distro >/dev/null 2>&1; then
+                              echo "proot-distro tidak ditemukan di Termux. OpenCode wajib dijalankan di dalam distro debian." >&2
+                              exit 127
+                            fi
+                            proot-distro login debian --shared-tmp -- bash -lc '
+                              PROMPT="${'$'}1"
+                              TARGET_DIR="${'$'}2"
+                              MODEL="${'$'}3"
+                              [ -f /root/.bashrc ] && . /root/.bashrc >/dev/null 2>&1 || true
+                              [ -f /root/.profile ] && . /root/.profile >/dev/null 2>&1 || true
+                              if [ -n "${'$'}TARGET_DIR" ] && [ -d "${'$'}TARGET_DIR" ]; then
+                                cd "${'$'}TARGET_DIR" 2>/dev/null || true
+                              fi
+                              export PATH="/root/.opencode/bin:/root/.local/bin:/root/.bun/bin:/root/.npm-global/bin:/root/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${'$'}PATH"
+                              for EXTRA_D in /root/.nvm/versions/node/*/bin /home/*/.opencode/bin /home/*/.local/bin /home/*/.bun/bin; do
+                                [ -d "${'$'}EXTRA_D" ] && PATH="${'$'}EXTRA_D:${'$'}PATH"
+                              done
+                              if [ -n "${'$'}MODEL" ]; then
+                                opencode run -m "${'$'}MODEL" "${'$'}PROMPT" </dev/null
+                                RC=${'$'}?
+                                if [ ${'$'}RC -ne 0 ]; then
+                                  opencode -m "${'$'}MODEL" -p "${'$'}PROMPT" </dev/null
+                                  RC=${'$'}?
+                                fi
+                              else
+                                opencode run "${'$'}PROMPT" </dev/null
+                                RC=${'$'}?
+                                if [ ${'$'}RC -ne 0 ]; then
+                                  opencode -p "${'$'}PROMPT" </dev/null
+                                  RC=${'$'}?
+                                fi
+                              fi
+                              exit ${'$'}RC
+                            ' nexa-opencode "${'$'}PROMPT" "${'$'}TARGET_DIR" "${'$'}MODEL"
+                            exit ${'$'}?
+                            """.trimIndent()
+                        } else {
+                            // Antigravity: 3 cara eksekusi (1: agyd, 2: agy di dalam distro debian, 3: agy di Termux)
+                            """
+                            PROMPT="${'$'}1"
+                            TARGET_DIR="${'$'}2"
+                            MODE="${'$'}3"
+                            MODEL="${'$'}4"
+                            if [ -n "${'$'}TARGET_DIR" ] && [ -d "${'$'}TARGET_DIR" ]; then
+                              cd "${'$'}TARGET_DIR" 2>/dev/null || true
+                            fi
+                            export PATH="${'$'}HOME/.local/bin:${'$'}HOME/bin:${'$'}HOME/.antigravity/bin:${'$'}HOME/.agy/bin:/data/data/com.termux/files/usr/bin:${'$'}PATH"
+
+                            # 1) Script 'agyd' (otomatis login debian & buka agy)
+                            run_agyd() {
+                              AGYD_BIN=$(command -v agyd 2>/dev/null || true)
+                              if [ -z "${'$'}AGYD_BIN" ]; then
+                                for CAND in "${'$'}HOME/agyd" "${'$'}HOME/bin/agyd" "${'$'}HOME/.local/bin/agyd" "/data/data/com.termux/files/usr/bin/agyd"; do
+                                  if [ -f "${'$'}CAND" ]; then AGYD_BIN="${'$'}CAND"; break; fi
+                                done
+                              fi
+                              [ -n "${'$'}AGYD_BIN" ] || return 127
+                              if grep -qE '\${'$'}@|\${'$'}\*|\${'$'}1' "${'$'}AGYD_BIN" 2>/dev/null; then
+                                if [ -n "${'$'}MODEL" ]; then
+                                  OUT=$("${'$'}AGYD_BIN" -m "${'$'}MODEL" -p "${'$'}PROMPT" </dev/null 2>&1)
+                                  RC=${'$'}?
+                                else
+                                  OUT=$("${'$'}AGYD_BIN" -p "${'$'}PROMPT" </dev/null 2>&1)
+                                  RC=${'$'}?
+                                fi
+                              elif grep -q 'proot-distro' "${'$'}AGYD_BIN" 2>/dev/null && grep -q 'agy' "${'$'}AGYD_BIN" 2>/dev/null; then
+                                MOD_SCRIPT=$(sed 's/\bagy\b/agy "\\${'$'}@"/' "${'$'}AGYD_BIN" 2>/dev/null)
+                                if [ -n "${'$'}MODEL" ]; then
+                                  OUT=$(sh -c "${'$'}MOD_SCRIPT" nexa-agyd -m "${'$'}MODEL" -p "${'$'}PROMPT" </dev/null 2>&1)
+                                  RC=${'$'}?
+                                else
+                                  OUT=$(sh -c "${'$'}MOD_SCRIPT" nexa-agyd -p "${'$'}PROMPT" </dev/null 2>&1)
+                                  RC=${'$'}?
+                                fi
+                              else
+                                if [ -n "${'$'}MODEL" ]; then
+                                  OUT=$("${'$'}AGYD_BIN" -m "${'$'}MODEL" -p "${'$'}PROMPT" </dev/null 2>&1)
+                                  RC=${'$'}?
+                                else
+                                  OUT=$("${'$'}AGYD_BIN" -p "${'$'}PROMPT" </dev/null 2>&1)
+                                  RC=${'$'}?
+                                fi
+                              fi
+                              if printf "%s" "${'$'}OUT" | grep -q "agy-termux"; then
+                                return 1
+                              fi
+                              printf "%s\n" "${'$'}OUT"
+                              return ${'$'}RC
+                            }
+
+                            # 2) 'agy' di dalam distro debian (proot-distro login debian)
+                            run_agy_debian() {
+                              command -v proot-distro >/dev/null 2>&1 || return 127
+                              proot-distro login debian --shared-tmp -- bash -lc '
+                                PROMPT="${'$'}1"
+                                TARGET_DIR="${'$'}2"
+                                MODEL="${'$'}3"
+                                [ -f /root/.bashrc ] && . /root/.bashrc >/dev/null 2>&1 || true
+                                [ -f /root/.profile ] && . /root/.profile >/dev/null 2>&1 || true
+                                if [ -n "${'$'}TARGET_DIR" ] && [ -d "${'$'}TARGET_DIR" ]; then
+                                  cd "${'$'}TARGET_DIR" 2>/dev/null || true
+                                fi
+                                CLEAN_PATH="/root/.antigravity/bin:/root/.agy/bin:/root/.local/bin:/root/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                                for EXTRA_D in /root/.nvm/versions/node/*/bin /root/.bun/bin /root/.npm-global/bin; do
+                                  [ -d "${'$'}EXTRA_D" ] && CLEAN_PATH="${'$'}EXTRA_D:${'$'}CLEAN_PATH"
+                                done
+                                export PATH="${'$'}CLEAN_PATH"
+                                command -v agy >/dev/null 2>&1 || exit 127
+                                if [ -n "${'$'}MODEL" ]; then
+                                  agy -m "${'$'}MODEL" -p "${'$'}PROMPT" </dev/null
+                                else
+                                  agy -p "${'$'}PROMPT" </dev/null
+                                fi
+                              ' nexa-agy-debian "${'$'}PROMPT" "${'$'}TARGET_DIR" "${'$'}MODEL"
+                              return ${'$'}?
+                            }
+
+                            # 3) 'agy' langsung di Termux
+                            run_agy_termux() {
+                              HOST_AGY=$(command -v agy 2>/dev/null || true)
+                              [ -n "${'$'}HOST_AGY" ] || return 127
+                              unset PROOT_TMP_DIR PROOT_ROOTFS PROOT_L2S_DIR
+                              if [ -n "${'$'}MODEL" ]; then
+                                "${'$'}HOST_AGY" -m "${'$'}MODEL" -p "${'$'}PROMPT" </dev/null
+                              else
+                                "${'$'}HOST_AGY" -p "${'$'}PROMPT" </dev/null
+                              fi
+                              return ${'$'}?
+                            }
+
+                            case "${'$'}MODE" in
+                              agyd)
+                                run_agyd || run_agy_debian || run_agy_termux
+                                exit ${'$'}?
+                                ;;
+                              debian)
+                                run_agy_debian || run_agyd || run_agy_termux
+                                exit ${'$'}?
+                                ;;
+                              termux)
+                                run_agy_termux || run_agyd || run_agy_debian
+                                exit ${'$'}?
+                                ;;
+                              *)
+                                run_agyd && exit 0
+                                run_agy_debian && exit 0
+                                run_agy_termux && exit 0
+                                ;;
+                            esac
+
+                            echo "Gagal menjalankan Antigravity: pastikan 'agyd', 'agy' di dalam distro debian, atau 'agy' di Termux sudah terpasang." >&2
+                            exit 127
+                            """.trimIndent()
+                        }
+
+                        val lastExec = termuxBridgeClient.executeCommand(
+                            port = bridgePort,
+                            args = listOf("sh", "-c", runnerScript, "nexa-ai", cliPromptWithSystemAndHistory, workspaceRootPath, agyMode, configuredModel),
+                            workingDir = workspaceRootPath,
+                            timeoutSec = 100,
+                            linuxMode = linuxMode,
+                            agentId = request.agentId,
+                            agentName = request.agentName,
+                            terminalSessionId = agentTermSessionId
+                        )
+
+                        val cleanOut = lastExec.stdout.replace(ansiRegex, "").trim()
+                        val cleanErr = lastExec.stderr.replace(ansiRegex, "").trim()
+                        val runtimeProbe = if (isOpenCode) health.opencode else health.agy
+                        val envUsed = runtimeProbe.distro?.takeIf { it.isNotBlank() } ?: linuxMode.label
+
+                        if (lastExec.success || (cleanOut.isNotBlank() && !cleanOut.contains("[agy-termux] This standalone port"))) {
+                            val replyText = cleanOut.ifBlank { cleanErr.ifBlank { "Perintah selesai dieksekusi oleh $chosenRuntime." } }
+                            ToolCallResult(
+                                toolCallId = request.toolCallId,
+                                toolId = request.toolId,
+                                status = ToolCallStatus.SUCCEEDED,
+                                structuredOutput = mapOf(
+                                    "aiResponse" to replyText,
+                                    "runtimeUsed" to chosenRuntime,
+                                    "environment" to envUsed,
+                                    "terminalSessionId" to lastExec.terminalSessionId
+                                ),
+                                humanReadableSummary = replyText,
+                                exitCode = lastExec.exitCode,
+                                durationMs = lastExec.durationMs,
+                                verificationResult = VerificationResult(true, "Executed via $chosenRuntime ($envUsed · session ${lastExec.terminalSessionId})")
+                            )
+                        } else {
+                            val combinedErr = listOf(cleanOut, cleanErr).filter { it.isNotBlank() }.joinToString("\n")
+                            val diagnosticMsg = buildString {
+                                append("Gagal menjalankan AI CLI `$chosenRuntime` di $envUsed [Sesi ${lastExec.terminalSessionId}] (exit ${lastExec.exitCode}). ")
+                                if (combinedErr.isNotBlank()) {
+                                    append("\nOutput CLI: ${combinedErr.take(500)}")
+                                } else if (isOpenCode) {
+                                    append("Pastikan `opencode` sudah terpasang dan dikonfigurasi di Termux atau `proot-distro login debian`.")
+                                } else {
+                                    append("Pastikan `agyd` atau `agy` sudah terpasang dan sudah login di `proot-distro login debian` atau Termux.")
+                                }
+                            }
+                            ToolCallResult(
+                                toolCallId = request.toolCallId,
+                                toolId = request.toolId,
+                                status = ToolCallStatus.FAILED,
+                                structuredOutput = mapOf(
+                                    "runtimeUsed" to chosenRuntime,
+                                    "environment" to envUsed,
+                                    "stderr" to combinedErr,
+                                    "terminalSessionId" to lastExec.terminalSessionId
+                                ),
+                                humanReadableSummary = diagnosticMsg,
+                                exitCode = lastExec.exitCode,
+                                durationMs = lastExec.durationMs,
+                                errorCode = "AI_CLI_EXEC_FAILED",
+                                diagnostics = combinedErr,
+                                verificationResult = VerificationResult(false, "CLI exited with ${lastExec.exitCode} in ${lastExec.terminalSessionId}")
+                            )
+                        }
                     }
                 }
             }

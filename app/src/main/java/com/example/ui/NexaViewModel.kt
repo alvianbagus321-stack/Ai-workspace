@@ -61,7 +61,11 @@ import com.example.execution.termux.TermuxBridgeClient
 import com.example.execution.termux.TermuxBridgeScriptProvider
 import com.example.execution.termux.TermuxEnvironmentDetector
 import com.example.execution.termux.TermuxEnvironmentStatus
+import com.example.core.database.CustomEndpointEntity
+import com.example.core.model.ApiProviderFormat
 import com.example.core.model.TaskPriority
+import com.example.execution.api.CustomApiEndpointClient
+import com.example.execution.api.EndpointTestResult
 import com.example.orchestration.AgentHandoffPackage
 import com.example.orchestration.FeasibilityMatrixProvider
 import com.example.orchestration.OrchestrationEngine
@@ -124,6 +128,7 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
 
     private val antigravityAdapter = AntigravityRuntimeAdapter()
     private val openCodeAdapter = OpenCodeRuntimeAdapter()
+    val customApiClient = CustomApiEndpointClient()
 
     val toolBroker = DeviceToolBroker(
         context = appContext,
@@ -134,7 +139,9 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
         termuxDetector = termuxDetector,
         termuxBridgeClient = termuxBridgeClient,
         skillRepositoryManager = skillRepositoryManager,
-        elevatedBridgeManager = elevatedBridgeManager
+        elevatedBridgeManager = elevatedBridgeManager,
+        secretManager = secretManager,
+        customApiClient = customApiClient
     )
 
     val orchestrationEngine = OrchestrationEngine(
@@ -180,6 +187,9 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val externalTools: StateFlow<List<ExternalToolEntity>> = repository.externalTools
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val customEndpoints: StateFlow<List<CustomEndpointEntity>> = repository.customEndpoints
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val orchestrationRunState: StateFlow<OrchestrationRunState> = orchestrationEngine.runState
@@ -233,6 +243,15 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _discoveredOpenCodeModels = MutableStateFlow<List<String>>(emptyList())
     val discoveredOpenCodeModels: StateFlow<List<String>> = _discoveredOpenCodeModels.asStateFlow()
+
+    private val _discoveredEndpointModels = MutableStateFlow<Map<String, List<String>>>(emptyMap())
+    val discoveredEndpointModels: StateFlow<Map<String, List<String>>> = _discoveredEndpointModels.asStateFlow()
+
+    private val _testingEndpointId = MutableStateFlow<String?>(null)
+    val testingEndpointId: StateFlow<String?> = _testingEndpointId.asStateFlow()
+
+    private val _lastEndpointTestResult = MutableStateFlow<EndpointTestResult?>(null)
+    val lastEndpointTestResult: StateFlow<EndpointTestResult?> = _lastEndpointTestResult.asStateFlow()
 
     private val _isScanningModels = MutableStateFlow(false)
     val isScanningModels: StateFlow<Boolean> = _isScanningModels.asStateFlow()
@@ -886,7 +905,14 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun confirmPendingRollback(workspace: WorkspaceEntity, sessionId: String = "session_default") {
         val teamId = workspace.defaultTeamId ?: teams.value.firstOrNull()?.id ?: return
-        orchestrationEngine.confirmPendingRollback(workspace, teamId, sessionId)
+        val cfg = settings.value
+        orchestrationEngine.confirmPendingRollback(
+            workspace = workspace,
+            teamId = teamId,
+            sessionId = sessionId,
+            bridgePort = cfg.bridgePort,
+            linuxMode = cfg.linuxEnvironmentMode
+        )
     }
 
     fun dismissPendingRollback(workspaceId: String, sessionId: String = "session_default") {
@@ -1181,11 +1207,17 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
         role: AgentRole,
         runtimeId: String,
         modelLabel: String,
-        permissionMode: DeviceAccessMode
+        permissionMode: DeviceAccessMode,
+        customEndpointId: String? = null
     ) {
         if (name.isBlank()) return
         viewModelScope.launch {
             val id = "agent_${UUID.randomUUID().toString().take(8)}"
+            val resolvedEndpointId = if (runtimeId == "rt_custom_api") {
+                customEndpointId ?: repository.getDefaultCustomEndpoint()?.id
+            } else {
+                null
+            }
             repository.upsertAgent(
                 AgentEntity(
                     id = id,
@@ -1193,6 +1225,7 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
                     name = name.trim(),
                     role = role.name,
                     runtimeId = runtimeId,
+                    customEndpointId = resolvedEndpointId,
                     modelLabel = modelLabel.ifBlank { "Runtime default" },
                     instructions = role.defaultPromptHint,
                     permissionMode = permissionMode.name
@@ -1209,25 +1242,65 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateAgentRuntime(agent: AgentEntity, newRuntimeId: String) {
         viewModelScope.launch {
-            val runtimeLabel = when (newRuntimeId) {
-                "rt_opencode" -> "OpenCode (Distro Debian)"
-                "rt_antigravity_agyd" -> "Antigravity (agyd)"
-                "rt_antigravity_debian" -> "Antigravity (agy Debian)"
-                "rt_antigravity_termux" -> "Antigravity (agy Termux)"
-                "rt_antigravity_cli" -> "Antigravity (Auto: agyd / Debian / Termux)"
-                else -> agent.modelLabel
+            val defaultEndpoint = if (newRuntimeId == "rt_custom_api") {
+                agent.customEndpointId?.let { repository.getCustomEndpointById(it) }
+                    ?: repository.getDefaultCustomEndpoint()
+            } else {
+                null
             }
-            val keepExistingCustomModel = agent.modelLabel.isNotBlank() &&
-                !agent.modelLabel.contains(" ") &&
-                !agent.modelLabel.contains("(") &&
-                !agent.modelLabel.equals("default", ignoreCase = true)
-            repository.upsertAgent(
-                agent.copy(
-                    runtimeId = newRuntimeId,
-                    modelLabel = if (keepExistingCustomModel) agent.modelLabel else runtimeLabel
-                )
+            updateAgentRuntimeAndEndpointInternal(agent, newRuntimeId, defaultEndpoint?.id)
+        }
+    }
+
+    fun updateAgentRuntimeAndEndpoint(agent: AgentEntity, newRuntimeId: String, endpointId: String?) {
+        viewModelScope.launch {
+            updateAgentRuntimeAndEndpointInternal(agent, newRuntimeId, endpointId)
+        }
+    }
+
+    private suspend fun updateAgentRuntimeAndEndpointInternal(
+        agent: AgentEntity,
+        newRuntimeId: String,
+        endpointId: String?
+    ) {
+        val resolvedEndpointId = if (newRuntimeId == "rt_custom_api") {
+            endpointId?.takeIf { it.isNotBlank() } ?: repository.getDefaultCustomEndpoint()?.id
+        } else {
+            null
+        }
+        val endpoint = resolvedEndpointId?.let { repository.getCustomEndpointById(it) }
+        val runtimeLabel = when (newRuntimeId) {
+            "rt_opencode" -> "OpenCode (Distro Debian)"
+            "rt_antigravity_agyd" -> "Antigravity (agyd)"
+            "rt_antigravity_debian" -> "Antigravity (agy Debian)"
+            "rt_antigravity_termux" -> "Antigravity (agy Termux)"
+            "rt_antigravity_cli" -> "Antigravity (Auto: agyd / Debian / Termux)"
+            "rt_custom_acp" -> "Custom ACP CLI"
+            "rt_custom_api" -> endpoint?.defaultModel?.takeIf { it.isNotBlank() } ?: "Custom HTTP API"
+            else -> agent.modelLabel
+        }
+        val keepExistingCustomModel = agent.modelLabel.isNotBlank() &&
+            !agent.modelLabel.contains(" ") &&
+            !agent.modelLabel.contains("(") &&
+            !agent.modelLabel.equals("default", ignoreCase = true) &&
+            !agent.modelLabel.equals("Runtime default", ignoreCase = true)
+        val nextModel = when {
+            newRuntimeId == "rt_custom_api" && endpoint != null && endpoint.defaultModel.isNotBlank() &&
+                (!keepExistingCustomModel || agent.runtimeId != "rt_custom_api") -> endpoint.defaultModel
+            keepExistingCustomModel -> agent.modelLabel
+            else -> runtimeLabel
+        }
+        repository.upsertAgent(
+            agent.copy(
+                runtimeId = newRuntimeId,
+                customEndpointId = resolvedEndpointId,
+                modelLabel = nextModel
             )
-            _toastBanner.value = "Runtime '${agent.name}' diubah ke $runtimeLabel."
+        )
+        _toastBanner.value = if (endpoint != null && newRuntimeId == "rt_custom_api") {
+            "Runtime '${agent.name}' diubah ke API '${endpoint.name}' ($nextModel)."
+        } else {
+            "Runtime '${agent.name}' diubah ke $runtimeLabel."
         }
     }
 
@@ -1241,6 +1314,144 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
             }
             repository.upsertAgent(agent.copy(modelLabel = savedModel))
             _toastBanner.value = "Model '${agent.name}' diubah ke $savedModel."
+        }
+    }
+
+    fun hasEndpointApiKey(endpointId: String): Boolean =
+        secretManager.hasSecret(secretManager.endpointSecretKey(endpointId))
+
+    fun getEndpointKeyPreview(endpointId: String): String {
+        val raw = secretManager.getSecret(secretManager.endpointSecretKey(endpointId)) ?: return ""
+        return secretManager.redactPreview(raw)
+    }
+
+    fun clearEndpointTestResult() {
+        _lastEndpointTestResult.value = null
+    }
+
+    fun saveCustomEndpoint(
+        existingId: String?,
+        name: String,
+        providerFormat: ApiProviderFormat,
+        baseUrl: String,
+        defaultModel: String,
+        apiKeyInput: String,
+        customHeadersJson: String = "{}",
+        isDefault: Boolean = false,
+        enabled: Boolean = true
+    ) {
+        val cleanName = name.trim()
+        val cleanUrl = baseUrl.trim()
+        if (cleanName.isBlank() || cleanUrl.isBlank()) {
+            _toastBanner.value = "Nama endpoint dan Base URL tidak boleh kosong."
+            return
+        }
+        viewModelScope.launch {
+            val id = existingId ?: "ep_${UUID.randomUUID().toString().take(8)}"
+            val allExisting = repository.getAllCustomEndpoints()
+            val makeDefault = isDefault || allExisting.isEmpty() || (existingId != null && repository.getCustomEndpointById(id)?.isDefault == true)
+            val entity = CustomEndpointEntity(
+                id = id,
+                name = cleanName,
+                providerFormat = providerFormat.name,
+                baseUrl = cleanUrl,
+                defaultModel = defaultModel.trim(),
+                customHeadersJson = customHeadersJson.trim().ifBlank { "{}" },
+                enabled = enabled,
+                isDefault = makeDefault,
+                updatedAt = System.currentTimeMillis()
+            )
+            repository.upsertCustomEndpoint(entity)
+            if (apiKeyInput.isNotBlank()) {
+                secretManager.saveSecret(secretManager.endpointSecretKey(id), apiKeyInput.trim())
+            }
+            _toastBanner.value = if (existingId == null) {
+                "Endpoint API '$cleanName' disimpan (key terenkripsi di Keystore)."
+            } else {
+                "Endpoint API '$cleanName' diperbarui."
+            }
+        }
+    }
+
+    fun setDefaultCustomEndpoint(endpointId: String) {
+        viewModelScope.launch {
+            repository.setDefaultCustomEndpoint(endpointId)
+            _toastBanner.value = "Endpoint default API diperbarui."
+        }
+    }
+
+    fun toggleCustomEndpointEnabled(endpoint: CustomEndpointEntity, enabled: Boolean) {
+        viewModelScope.launch {
+            repository.upsertCustomEndpoint(
+                endpoint.copy(enabled = enabled, updatedAt = System.currentTimeMillis())
+            )
+        }
+    }
+
+    fun deleteCustomEndpoint(endpoint: CustomEndpointEntity) {
+        viewModelScope.launch {
+            repository.deleteCustomEndpoint(endpoint.id)
+            secretManager.deleteSecret(secretManager.endpointSecretKey(endpoint.id))
+            _discoveredEndpointModels.value = _discoveredEndpointModels.value - endpoint.id
+            _toastBanner.value = "Endpoint '${endpoint.name}' dan API key-nya dihapus."
+        }
+    }
+
+    fun testAndFetchModelsCustomEndpoint(endpointId: String) {
+        viewModelScope.launch {
+            if (_testingEndpointId.value != null) return@launch
+            _testingEndpointId.value = endpointId
+            try {
+                val ep = repository.getCustomEndpointById(endpointId)
+                if (ep == null) {
+                    _toastBanner.value = "Endpoint tidak ditemukan."
+                    return@launch
+                }
+                val apiKey = secretManager.getSecret(secretManager.endpointSecretKey(ep.id))
+                val res = customApiClient.fetchModels(ep, apiKey)
+                _lastEndpointTestResult.value = res
+                if (res.discoveredModels.isNotEmpty()) {
+                    _discoveredEndpointModels.value = _discoveredEndpointModels.value + (ep.id to res.discoveredModels)
+                }
+                _toastBanner.value = res.message
+            } finally {
+                _testingEndpointId.value = null
+            }
+        }
+    }
+
+    fun testDraftCustomEndpoint(
+        existingId: String?,
+        name: String,
+        providerFormat: ApiProviderFormat,
+        baseUrl: String,
+        defaultModel: String,
+        apiKeyInput: String,
+        customHeadersJson: String
+    ) {
+        viewModelScope.launch {
+            val probeId = existingId ?: "ep_probe"
+            _testingEndpointId.value = probeId
+            try {
+                val keyToUse = apiKeyInput.trim().takeIf { it.isNotBlank() }
+                    ?: existingId?.let { secretManager.getSecret(secretManager.endpointSecretKey(it)) }
+                val tempEntity = CustomEndpointEntity(
+                    id = probeId,
+                    name = name.ifBlank { providerFormat.displayName },
+                    providerFormat = providerFormat.name,
+                    baseUrl = baseUrl.trim(),
+                    defaultModel = defaultModel.trim(),
+                    customHeadersJson = customHeadersJson.trim().ifBlank { "{}" }
+                )
+                val res = customApiClient.fetchModels(tempEntity, keyToUse)
+                _lastEndpointTestResult.value = res
+                if (existingId != null && res.discoveredModels.isNotEmpty()) {
+                    _discoveredEndpointModels.value = _discoveredEndpointModels.value + (existingId to res.discoveredModels)
+                }
+                _toastBanner.value = res.message
+            } finally {
+                _testingEndpointId.value = null
+            }
         }
     }
 

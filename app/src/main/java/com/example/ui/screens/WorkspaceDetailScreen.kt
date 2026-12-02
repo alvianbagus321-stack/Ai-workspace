@@ -30,7 +30,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Add
@@ -74,6 +76,7 @@ import androidx.compose.ui.unit.dp
 import com.example.core.database.AgentEntity
 import com.example.core.database.AgentMessageEntity
 import com.example.core.database.ChatSessionEntity
+import com.example.core.database.CustomEndpointEntity
 import com.example.core.database.ExternalToolEntity
 import com.example.core.database.TaskEntity
 import com.example.core.database.WorkspaceEntity
@@ -147,10 +150,15 @@ fun WorkspaceDetailScreen(
     onDeleteSession: (String) -> Unit = {},
     onSelectSessionAgent: (AgentEntity?) -> Unit = {},
     onSelectAllSquad: () -> Unit = {},
+    customEndpoints: List<CustomEndpointEntity> = emptyList(),
     discoveredOpenCodeModels: List<String> = emptyList(),
+    discoveredEndpointModels: Map<String, List<String>> = emptyMap(),
+    testingEndpointId: String? = null,
     isScanningModels: Boolean = false,
     onUpdateAgentModel: (AgentEntity, String) -> Unit = { _, _ -> },
+    onUpdateAgentRuntimeAndEndpoint: (AgentEntity, String, String?) -> Unit = { _, _, _ -> },
     onScanAvailableModels: () -> Unit = {},
+    onTestCustomEndpoint: (String) -> Unit = {},
     onInstallMcpTemplate: (McpServerTemplate, String) -> Unit = { _, _ -> },
     onAddCustomMcp: (name: String, binary: String, args: String, envVar: String, description: String) -> Unit = { _, _, _, _, _ -> },
     onToggleMcpEnabled: (String, Boolean) -> Unit = { _, _ -> },
@@ -811,16 +819,52 @@ fun WorkspaceDetailScreen(
         var targetAgentForModel by remember(activeModelAgent, workspaceSquadAgents) {
             mutableStateOf(activeModelAgent ?: workspaceSquadAgents.firstOrNull())
         }
-        var modelDraft by remember(targetAgentForModel?.id) {
-            val cur = targetAgentForModel?.modelLabel.orEmpty()
+        var selectedRuntimeDraft by remember(targetAgentForModel?.id, targetAgentForModel?.runtimeId) {
+            mutableStateOf(targetAgentForModel?.runtimeId ?: "rt_antigravity_cli")
+        }
+        var selectedEndpointDraftId by remember(targetAgentForModel?.id, targetAgentForModel?.customEndpointId, customEndpoints) {
             mutableStateOf(
-                if (cur.contains(" ") || cur.contains("(") || cur.equals("default", ignoreCase = true)) "" else cur
+                targetAgentForModel?.customEndpointId
+                    ?: customEndpoints.firstOrNull { it.isDefault }?.id
+                    ?: customEndpoints.firstOrNull()?.id
             )
         }
-        val isOcAgent = targetAgentForModel?.runtimeId?.contains("opencode", ignoreCase = true) == true
-        val modelChoices = remember(isOcAgent, discoveredOpenCodeModels) {
-            if (isOcAgent) {
-                (listOf("Default") + discoveredOpenCodeModels + listOf(
+        var modelDraft by remember(
+            targetAgentForModel?.id,
+            targetAgentForModel?.modelLabel,
+            targetAgentForModel?.customEndpointId
+        ) {
+            val cur = targetAgentForModel?.modelLabel.orEmpty()
+            mutableStateOf(
+                if (cur.contains(" ") || cur.contains("(") || cur.equals("default", ignoreCase = true) ||
+                    cur.equals("Runtime default", ignoreCase = true)
+                ) "" else cur
+            )
+        }
+        val isOcAgent = selectedRuntimeDraft.contains("opencode", ignoreCase = true)
+        val isApiAgent = selectedRuntimeDraft == "rt_custom_api"
+        val chosenEndpoint = selectedEndpointDraftId?.let { eid -> customEndpoints.firstOrNull { it.id == eid } }
+        val discoveredEpModels = selectedEndpointDraftId?.let { discoveredEndpointModels[it] }.orEmpty()
+
+        val modelChoices = remember(
+            selectedRuntimeDraft,
+            selectedEndpointDraftId,
+            discoveredOpenCodeModels,
+            discoveredEpModels
+        ) {
+            when {
+                isApiAgent -> (listOfNotNull(
+                    "Default",
+                    chosenEndpoint?.defaultModel?.takeIf { it.isNotBlank() }
+                ) + discoveredEpModels + listOf(
+                    "gpt-4o",
+                    "claude-sonnet-4-5",
+                    "gemini-2.5-pro",
+                    "gemini-2.5-flash",
+                    "deepseek-chat"
+                )).distinct()
+
+                isOcAgent -> (listOf("Default") + discoveredOpenCodeModels + listOf(
                     "opencode/big-pickle",
                     "opencode/glm-4.7-free",
                     "google/gemini-2.5-pro",
@@ -828,8 +872,8 @@ fun WorkspaceDetailScreen(
                     "anthropic/claude-sonnet-4-5",
                     "openai/gpt-4o"
                 )).distinct()
-            } else {
-                listOf(
+
+                else -> listOf(
                     "Default",
                     "gemini-2.5-pro",
                     "gemini-2.5-flash",
@@ -842,11 +886,14 @@ fun WorkspaceDetailScreen(
 
         AlertDialog(
             onDismissRequest = { showModelPickerDialog = false },
-            title = { Text("Ganti Model AI") },
+            title = { Text("Ganti Runtime & Model AI") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(NexaSpacing.xs)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(NexaSpacing.xs)
+                ) {
                     Text(
-                        text = "Pilih agent & model yang akan dipakai saat menjalankan CLI (flag -m):",
+                        text = "Pilih agent, runtime (CLI atau Custom HTTP API), dan model yang dipakai:",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -854,7 +901,12 @@ fun WorkspaceDetailScreen(
                         Text("Agent:", style = MaterialTheme.typography.labelLarge)
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             items(workspaceSquadAgents, key = { it.id }) { ag ->
-                                val rtShort = if (ag.runtimeId.contains("opencode", ignoreCase = true)) "OpenCode" else "agy"
+                                val rtShort = when {
+                                    ag.runtimeId == "rt_custom_api" || !ag.customEndpointId.isNullOrBlank() -> "API"
+                                    ag.runtimeId.contains("opencode", ignoreCase = true) -> "OpenCode"
+                                    ag.runtimeId == "rt_custom_acp" -> "ACP"
+                                    else -> "agy"
+                                }
                                 FilterChip(
                                     selected = targetAgentForModel?.id == ag.id,
                                     onClick = { targetAgentForModel = ag },
@@ -863,6 +915,75 @@ fun WorkspaceDetailScreen(
                             }
                         }
                     }
+
+                    Text("Runtime Eksekusi:", style = MaterialTheme.typography.labelLarge)
+                    val quickRuntimes = listOf(
+                        "rt_antigravity_cli" to "Antigravity CLI",
+                        "rt_opencode" to "OpenCode (Debian)",
+                        "rt_custom_api" to "Custom HTTP API"
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(quickRuntimes) { (rtId, rtTitle) ->
+                            val isSelected = if (rtId == "rt_antigravity_cli") {
+                                selectedRuntimeDraft.startsWith("rt_antigravity")
+                            } else {
+                                selectedRuntimeDraft == rtId
+                            }
+                            FilterChip(
+                                selected = isSelected,
+                                onClick = {
+                                    selectedRuntimeDraft = rtId
+                                    if (rtId == "rt_custom_api" && chosenEndpoint != null && chosenEndpoint.defaultModel.isNotBlank() && modelDraft.isBlank()) {
+                                        modelDraft = chosenEndpoint.defaultModel
+                                    }
+                                },
+                                label = { Text(rtTitle) }
+                            )
+                        }
+                    }
+
+                    if (isApiAgent) {
+                        Text("Custom API Endpoint:", style = MaterialTheme.typography.labelLarge)
+                        if (customEndpoints.isEmpty()) {
+                            Text(
+                                text = "Belum ada Custom Endpoint. Tambahkan dulu di tab Access -> Custom AI Endpoints.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        } else {
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                items(customEndpoints, key = { it.id }) { ep ->
+                                    FilterChip(
+                                        selected = ep.id == selectedEndpointDraftId,
+                                        onClick = {
+                                            selectedEndpointDraftId = ep.id
+                                            if (ep.defaultModel.isNotBlank()) {
+                                                modelDraft = ep.defaultModel
+                                            }
+                                        },
+                                        label = { Text(ep.name) }
+                                    )
+                                }
+                            }
+                            if (selectedEndpointDraftId != null) {
+                                OutlinedButton(
+                                    onClick = { onTestCustomEndpoint(selectedEndpointDraftId!!) },
+                                    enabled = testingEndpointId == null,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("fetch_endpoint_models_dialog_button")
+                                ) {
+                                    Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        if (testingEndpointId == selectedEndpointDraftId) "Mengambil model dari endpoint..."
+                                        else "Ambil Daftar Model Endpoint (${discoveredEpModels.size})"
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     if (isOcAgent) {
                         OutlinedButton(
                             onClick = onScanAvailableModels,
@@ -896,9 +1017,15 @@ fun WorkspaceDetailScreen(
                     OutlinedTextField(
                         value = modelDraft,
                         onValueChange = { modelDraft = it },
-                        label = { Text("Model ID Kustom (kosongkan = Default CLI)") },
+                        label = { Text("Model ID Kustom (kosongkan = Default)") },
                         placeholder = {
-                            Text(if (isOcAgent) "Contoh: google/gemini-2.5-pro" else "Contoh: gemini-2.5-pro")
+                            Text(
+                                when {
+                                    isApiAgent -> chosenEndpoint?.defaultModel?.ifBlank { "gpt-4o" } ?: "gpt-4o"
+                                    isOcAgent -> "Contoh: google/gemini-2.5-pro"
+                                    else -> "Contoh: gemini-2.5-pro"
+                                }
+                            )
                         },
                         singleLine = true,
                         modifier = Modifier
@@ -911,13 +1038,20 @@ fun WorkspaceDetailScreen(
                 Button(
                     onClick = {
                         targetAgentForModel?.let { ag ->
-                            onUpdateAgentModel(ag, modelDraft.ifBlank { "Default" })
+                            val nextEpId = if (isApiAgent) selectedEndpointDraftId else null
+                            if (selectedRuntimeDraft != ag.runtimeId || nextEpId != ag.customEndpointId) {
+                                onUpdateAgentRuntimeAndEndpoint(ag, selectedRuntimeDraft, nextEpId)
+                            }
+                            val nextModel = modelDraft.trim().ifBlank {
+                                if (isApiAgent) chosenEndpoint?.defaultModel?.ifBlank { "Default" } ?: "Default" else "Default"
+                            }
+                            onUpdateAgentModel(ag.copy(runtimeId = selectedRuntimeDraft, customEndpointId = nextEpId), nextModel)
                         }
                         showModelPickerDialog = false
                     },
                     modifier = Modifier.testTag("confirm_save_model_button")
                 ) {
-                    Text("Simpan Model")
+                    Text("Simpan")
                 }
             },
             dismissButton = {
@@ -1035,7 +1169,12 @@ private fun WorkspaceChatTab(
                 )
             }
             items(squadAgents, key = { it.id }) { ag ->
-                val rtBadge = if (ag.runtimeId.contains("opencode", ignoreCase = true)) "opencode" else "agy"
+                val rtBadge = when {
+                    ag.runtimeId == "rt_custom_api" || !ag.customEndpointId.isNullOrBlank() -> "api"
+                    ag.runtimeId.contains("opencode", ignoreCase = true) -> "opencode"
+                    ag.runtimeId == "rt_custom_acp" -> "acp"
+                    else -> "agy"
+                }
                 FilterChip(
                     selected = activeSession?.selectedAgentId == ag.id,
                     onClick = { onSelectSessionAgent(ag) },

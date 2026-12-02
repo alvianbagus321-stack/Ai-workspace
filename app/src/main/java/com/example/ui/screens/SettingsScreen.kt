@@ -59,8 +59,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import com.example.R
+import com.example.core.database.CustomEndpointEntity
 import com.example.core.model.AccentTheme
 import com.example.core.model.AgentPermissionPreset
+import com.example.core.model.ApiProviderFormat
 import com.example.core.model.DeviceAccessMode
 import com.example.core.model.ElevatedBackendMode
 import com.example.core.model.FeasibilityMatrixItem
@@ -70,6 +72,7 @@ import com.example.core.model.ThemeMode
 import com.example.core.preferences.NexaSettings
 import com.example.device.AccessibilityRuntimeState
 import com.example.device.DevicePermissionSnapshot
+import com.example.execution.api.EndpointTestResult
 import com.example.execution.elevated.ElevatedBridgeManager
 import com.example.execution.elevated.ElevatedConnectionStatus
 import com.example.execution.termux.BridgeHealthResponse
@@ -137,6 +140,37 @@ fun SettingsScreen(
     onGetAntigravityGuide: () -> String,
     onGetOpenCodeGuide: () -> String,
     onRequestStopAll: () -> Unit,
+    customEndpoints: List<CustomEndpointEntity> = emptyList(),
+    discoveredEndpointModels: Map<String, List<String>> = emptyMap(),
+    testingEndpointId: String? = null,
+    lastEndpointTestResult: EndpointTestResult? = null,
+    onHasEndpointApiKey: (String) -> Boolean = { false },
+    onGetEndpointKeyPreview: (String) -> String = { "Not set" },
+    onSaveCustomEndpoint: (
+        existingId: String?,
+        name: String,
+        providerFormat: ApiProviderFormat,
+        baseUrl: String,
+        defaultModel: String,
+        apiKeyInput: String,
+        customHeadersJson: String,
+        isDefault: Boolean,
+        enabled: Boolean
+    ) -> Unit = { _, _, _, _, _, _, _, _, _ -> },
+    onDeleteCustomEndpoint: (CustomEndpointEntity) -> Unit = {},
+    onSetDefaultCustomEndpoint: (String) -> Unit = {},
+    onToggleCustomEndpointEnabled: (CustomEndpointEntity, Boolean) -> Unit = { _, _ -> },
+    onTestCustomEndpoint: (String) -> Unit = {},
+    onTestDraftCustomEndpoint: (
+        existingId: String?,
+        name: String,
+        providerFormat: ApiProviderFormat,
+        baseUrl: String,
+        defaultModel: String,
+        apiKeyInput: String,
+        customHeadersJson: String
+    ) -> Unit = { _, _, _, _, _, _, _ -> },
+    onClearEndpointTestResult: () -> Unit = {},
     contentPadding: PaddingValues
 ) {
     val nexaColors = LocalNexaColors.current
@@ -330,6 +364,25 @@ fun SettingsScreen(
                     }
                 }
             }
+        }
+
+        // 4b. Custom HTTP AI Endpoints (OpenAI, OpenRouter, DeepSeek, Groq, Anthropic, Gemini REST, Ollama)
+        item {
+            CustomApiEndpointsCard(
+                endpoints = customEndpoints,
+                discoveredEndpointModels = discoveredEndpointModels,
+                testingEndpointId = testingEndpointId,
+                lastTestResult = lastEndpointTestResult,
+                getKeyPreview = onGetEndpointKeyPreview,
+                hasApiKey = onHasEndpointApiKey,
+                onSaveEndpoint = onSaveCustomEndpoint,
+                onDeleteEndpoint = onDeleteCustomEndpoint,
+                onSetDefaultEndpoint = onSetDefaultCustomEndpoint,
+                onToggleEnabled = onToggleCustomEndpointEnabled,
+                onTestEndpoint = onTestCustomEndpoint,
+                onTestDraftEndpoint = onTestDraftCustomEndpoint,
+                onClearTestResult = onClearEndpointTestResult
+            )
         }
 
         // 5. Workspace & Optics (Concurrency Scrubber, Theme Mode, Accent Swatches, Core Toggles)

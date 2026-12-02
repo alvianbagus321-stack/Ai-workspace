@@ -128,6 +128,10 @@ fun NexaAppRoot(viewModel: NexaViewModel) {
     val recentAttachments by viewModel.recentAttachments.collectAsStateWithLifecycle()
     val attachmentError by viewModel.attachmentError.collectAsStateWithLifecycle()
     val discoveredOpenCodeModels by viewModel.discoveredOpenCodeModels.collectAsStateWithLifecycle()
+    val customEndpoints by viewModel.customEndpoints.collectAsStateWithLifecycle()
+    val discoveredEndpointModels by viewModel.discoveredEndpointModels.collectAsStateWithLifecycle()
+    val testingEndpointId by viewModel.testingEndpointId.collectAsStateWithLifecycle()
+    val lastEndpointTestResult by viewModel.lastEndpointTestResult.collectAsStateWithLifecycle()
     val isScanningModels by viewModel.isScanningModels.collectAsStateWithLifecycle()
 
     var currentDestination by remember { mutableStateOf(NexaDestination.HOME) }
@@ -359,10 +363,15 @@ fun NexaAppRoot(viewModel: NexaViewModel) {
                                             viewModel.selectAllSquadForSession(activeSession)
                                         }
                                     },
+                                    customEndpoints = customEndpoints,
                                     discoveredOpenCodeModels = discoveredOpenCodeModels,
+                                    discoveredEndpointModels = discoveredEndpointModels,
+                                    testingEndpointId = testingEndpointId,
                                     isScanningModels = isScanningModels,
                                     onUpdateAgentModel = viewModel::updateAgentModel,
+                                    onUpdateAgentRuntimeAndEndpoint = viewModel::updateAgentRuntimeAndEndpoint,
                                     onScanAvailableModels = viewModel::scanAvailableCliModels,
+                                    onTestCustomEndpoint = viewModel::testAndFetchModelsCustomEndpoint,
                                     onInstallMcpTemplate = { tpl, apiToken ->
                                         viewModel.installMcpTemplate(activeWorkspace, tpl, apiToken)
                                     },
@@ -519,10 +528,15 @@ fun NexaAppRoot(viewModel: NexaViewModel) {
                                             onRemoveAgent = viewModel::removeAgent,
                                             onUpdateTeamMode = viewModel::updateTeamMode,
                                             onUpdateAgentRuntime = viewModel::updateAgentRuntime,
+                                            onUpdateAgentRuntimeAndEndpoint = viewModel::updateAgentRuntimeAndEndpoint,
+                                            customEndpoints = customEndpoints,
                                             discoveredOpenCodeModels = discoveredOpenCodeModels,
+                                            discoveredEndpointModels = discoveredEndpointModels,
+                                            testingEndpointId = testingEndpointId,
                                             isScanningModels = isScanningModels,
                                             onUpdateAgentModel = viewModel::updateAgentModel,
                                             onScanAvailableModels = viewModel::scanAvailableCliModels,
+                                            onTestCustomEndpoint = viewModel::testAndFetchModelsCustomEndpoint,
                                             onDownloadSkillFromUrl = viewModel::downloadSkillFromUrl,
                                             onCreateCustomSkill = viewModel::createCustomSkill,
                                             onToggleSkillEnabled = viewModel::toggleSkillEnabled,
@@ -622,6 +636,19 @@ fun NexaAppRoot(viewModel: NexaViewModel) {
                                             onGetAntigravityGuide = viewModel::getAntigravitySetupGuide,
                                             onGetOpenCodeGuide = viewModel::getOpenCodeSetupGuide,
                                             onRequestStopAll = { showStopAllConfirm = true },
+                                            customEndpoints = customEndpoints,
+                                            discoveredEndpointModels = discoveredEndpointModels,
+                                            testingEndpointId = testingEndpointId,
+                                            lastEndpointTestResult = lastEndpointTestResult,
+                                            onHasEndpointApiKey = viewModel::hasEndpointApiKey,
+                                            onGetEndpointKeyPreview = viewModel::getEndpointKeyPreview,
+                                            onSaveCustomEndpoint = viewModel::saveCustomEndpoint,
+                                            onDeleteCustomEndpoint = viewModel::deleteCustomEndpoint,
+                                            onSetDefaultCustomEndpoint = viewModel::setDefaultCustomEndpoint,
+                                            onToggleCustomEndpointEnabled = viewModel::toggleCustomEndpointEnabled,
+                                            onTestCustomEndpoint = viewModel::testAndFetchModelsCustomEndpoint,
+                                            onTestDraftCustomEndpoint = viewModel::testDraftCustomEndpoint,
+                                            onClearEndpointTestResult = viewModel::clearEndpointTestResult,
                                             contentPadding = screenPadding
                                         )
                                     }

@@ -15,6 +15,37 @@ enum class RuntimeType(val displayName: String, val defaultBinary: String, val d
         displayName = "Custom ACP Runtime",
         defaultBinary = "",
         defaultAcpArgs = listOf("acp")
+    ),
+    CUSTOM_API(
+        displayName = "Custom HTTP API",
+        defaultBinary = "https",
+        defaultAcpArgs = emptyList()
+    )
+}
+
+enum class ApiProviderFormat(
+    val displayName: String,
+    val shortLabel: String,
+    val defaultBaseUrl: String,
+    val defaultModelPlaceholder: String
+) {
+    OPENAI_COMPATIBLE(
+        displayName = "OpenAI-Compatible (/v1/chat/completions)",
+        shortLabel = "OpenAI",
+        defaultBaseUrl = "https://api.openai.com/v1",
+        defaultModelPlaceholder = "gpt-4o-mini"
+    ),
+    ANTHROPIC(
+        displayName = "Anthropic Messages (/v1/messages)",
+        shortLabel = "Anthropic",
+        defaultBaseUrl = "https://api.anthropic.com/v1",
+        defaultModelPlaceholder = "claude-sonnet-4-5"
+    ),
+    GEMINI(
+        displayName = "Google Gemini REST (/v1beta)",
+        shortLabel = "Gemini",
+        defaultBaseUrl = "https://generativelanguage.googleapis.com/v1beta",
+        defaultModelPlaceholder = "gemini-2.5-flash"
     )
 }
 
