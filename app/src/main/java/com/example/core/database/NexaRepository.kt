@@ -194,7 +194,8 @@ class NexaRepository(
                         installed = prev.installed,
                         detectedVersion = prev.detectedVersion,
                         authState = prev.authState,
-                        statusNote = prev.statusNote
+                        statusNote = prev.statusNote,
+                        customAcpScript = prev.customAcpScript
                     )
                 } else {
                     def
@@ -765,4 +766,15 @@ class NexaRepository(
     }
 
     suspend fun deleteCustomEndpoint(id: String) = customEndpointDao.deleteEndpointById(id)
+
+    // ACP Protocol Script helpers
+    suspend fun updateAgentAcpScript(agentId: String, customScript: String) {
+        val existing = teamAndAgentDao.getAgentById(agentId) ?: return
+        teamAndAgentDao.upsertAgent(existing.copy(customAcpScript = customScript.trim()))
+    }
+
+    suspend fun updateRuntimeAcpScript(runtimeId: String, customScript: String) {
+        val existing = runtimeDao.getById(runtimeId) ?: return
+        runtimeDao.upsert(existing.copy(customAcpScript = customScript.trim()))
+    }
 }

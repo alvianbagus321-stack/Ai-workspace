@@ -31,8 +31,10 @@ import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Memory
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.RocketLaunch
 import androidx.compose.material.icons.outlined.StopCircle
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.Tune
@@ -120,6 +122,7 @@ fun SettingsScreen(
     onRotateBridgeToken: () -> Unit,
     onLaunchTermux: () -> Unit,
     onStartSavedBridgeViaRunCommand: () -> Unit,
+    onOneClickSetupLoopback: ((String) -> Unit) -> Unit = {},
     onConnectWirelessAdb: (host: String, port: Int) -> Unit,
     onPairWirelessAdb: (host: String, pairPort: Int, pairCode: String) -> Unit,
     onLaunchShizuku: () -> Unit,
@@ -348,8 +351,34 @@ fun SettingsScreen(
                     )
                 }
 
+                Spacer(Modifier.height(NexaSpacing.sm))
+                Button(
+                    onClick = {
+                        onOneClickSetupLoopback { script ->
+                            clipboard.setText(AnnotatedString(script))
+                        }
+                    },
+                    shape = RoundedCornerShape(NexaRadius.md),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = NexaTouchTarget.minSize)
+                        .testTag("settings_one_click_setup_loopback_button")
+                ) {
+                    Icon(
+                        imageVector = if (bridgeHealth.connected) Icons.Outlined.Check else Icons.Outlined.RocketLaunch,
+                        contentDescription = null,
+                        modifier = Modifier.size(NexaIconSize.sm)
+                    )
+                    Spacer(Modifier.width(NexaSpacing.xs))
+                    Text(
+                        if (bridgeHealth.connected) "Loopback Aktif · Re-Sync 1-Click"
+                        else "1-Click Setup & Aktifkan Loopback",
+                        maxLines = 1
+                    )
+                }
+
                 if (termuxStatus.isTermuxInstalled) {
-                    Spacer(Modifier.height(NexaSpacing.sm))
+                    Spacer(Modifier.height(NexaSpacing.xs))
                     OutlinedButton(
                         onClick = onLaunchTermux,
                         shape = RoundedCornerShape(NexaRadius.md),

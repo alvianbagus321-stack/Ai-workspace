@@ -177,14 +177,18 @@ class H(BaseHTTPRequestHandler):
       if os.path.isdir(xp):ex[k]=xp
    t0=time.time();pr=None
    try:
-    pr=subprocess.Popen(args,cwd=cwd,env=genv(ex),stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,shell=False,start_new_session=True)
+    pr=subprocess.Popen(args,cwd=cwd,env=genv(ex),stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,shell=False,start_new_session=True)
     with LOCK:SESS[sid]={"p":pr,"c":" ".join(args)[:180],"a":str(b.get("agentId") or ""),"n":str(b.get("agentName") or "")}
     o,er=pr.communicate(timeout=to)
     return self.sj(200,{"sessionId":sid,"pid":pr.pid,"exitCode":pr.returncode,"stdout":(o or "")[:65536],"stderr":(er or "")[:65536],"durationMs":int((time.time()-t0)*1000)})
    except subprocess.TimeoutExpired:
     if pr:
-     try:pr.kill()
-     except Exception:pass
+     try:
+      import signal
+      os.killpg(os.getpgid(pr.pid),signal.SIGKILL)
+     except Exception:
+      try:pr.kill()
+      except Exception:pass
     return self.sj(408,{"error":"Command timed out","sessionId":sid})
    except Exception as e:return self.sj(500,{"error":str(e),"sessionId":sid})
    finally:
@@ -207,7 +211,9 @@ class H(BaseHTTPRequestHandler):
   return self.sj(404,{"error":"Not found"})
 if __name__=="__main__":
  print(f"Nexa Termux Bridge listening on http://{HOST}:{PORT}",flush=True)
- ThreadingHTTPServer((HOST,PORT),H).serve_forever()
+ srv=ThreadingHTTPServer((HOST,PORT),H)
+ srv.daemon_threads=True
+ srv.serve_forever()
 """.trimIndent()
 
     fun generateProfileLoginCommand(profileId: String): String {
@@ -597,6 +603,7 @@ class NexaBridgeHandler(BaseHTTPRequestHandler):
                     args,
                     cwd=cwd,
                     env=proc_env,
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -623,9 +630,13 @@ class NexaBridgeHandler(BaseHTTPRequestHandler):
             except subprocess.TimeoutExpired:
                 if proc is not None:
                     try:
-                        proc.kill()
+                        import signal
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
                     except Exception:
-                        pass
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
                 return self._send_json(408, {"error": "Command timed out", "sessionId": session_id})
             except Exception as exc:
                 return self._send_json(500, {"error": str(exc), "sessionId": session_id})

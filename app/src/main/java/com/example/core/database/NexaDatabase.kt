@@ -25,7 +25,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ExternalToolEntity::class,
         CustomEndpointEntity::class
     ],
-    version = 6,
+    version = 8,
     exportSchema = false
 )
 abstract class NexaDatabase : RoomDatabase() {
@@ -172,6 +172,23 @@ abstract class NexaDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_6_7: Migration = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `external_tools` ADD COLUMN `transportType` TEXT NOT NULL DEFAULT 'STDIO'")
+                db.execSQL("ALTER TABLE `external_tools` ADD COLUMN `endpointUrl` TEXT")
+                db.execSQL("ALTER TABLE `external_tools` ADD COLUMN `oauthStatus` TEXT NOT NULL DEFAULT 'NONE'")
+                db.execSQL("ALTER TABLE `external_tools` ADD COLUMN `oauthAccountLabel` TEXT")
+                db.execSQL("ALTER TABLE `external_tools` ADD COLUMN `discoveredToolsCsv` TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
+        val MIGRATION_7_8: Migration = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `agents` ADD COLUMN `customAcpScript` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `agent_runtimes` ADD COLUMN `customAcpScript` TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun getInstance(context: Context): NexaDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -179,7 +196,15 @@ abstract class NexaDatabase : RoomDatabase() {
                     NexaDatabase::class.java,
                     "nexa_agent_hub.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                    .addMigrations(
+                        MIGRATION_1_2,
+                        MIGRATION_2_3,
+                        MIGRATION_3_4,
+                        MIGRATION_4_5,
+                        MIGRATION_5_6,
+                        MIGRATION_6_7,
+                        MIGRATION_7_8
+                    )
                     .fallbackToDestructiveMigration()
                     .build()
                     .also { INSTANCE = it }

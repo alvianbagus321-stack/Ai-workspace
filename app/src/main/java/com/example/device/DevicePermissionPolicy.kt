@@ -70,10 +70,14 @@ class DevicePermissionPolicy {
         }
 
         // 2. Enforce DeviceAccessMode gate (Mode A < Mode B < Mode C < Mode D)
-        val effectiveMode = if (permissionPreset == AgentPermissionPreset.SANDBOXED) {
-            DeviceAccessMode.WORKSPACE_ONLY
-        } else {
-            activeMode
+        val effectiveMode = when (permissionPreset) {
+            AgentPermissionPreset.SANDBOXED -> DeviceAccessMode.WORKSPACE_ONLY
+            AgentPermissionPreset.FULL_ACCESS -> if (activeMode.ordinal < DeviceAccessMode.USER_APPROVED_AUTOMATION.ordinal) {
+                DeviceAccessMode.USER_APPROVED_AUTOMATION
+            } else {
+                activeMode
+            }
+            else -> activeMode
         }
         if (effectiveMode.ordinal < definition.minimumAccessMode.ordinal) {
             return PolicyDecision.BlockDenied(
@@ -96,8 +100,13 @@ class DevicePermissionPolicy {
 
         // 4. Elevate effective risk tier for destructive or network terminal commands
         val effectiveTier = if (definition.toolId == "terminal.execute") {
-            val args = request.arguments["args"].orEmpty().split("\u001F").ifEmpty {
-                request.arguments["args"].orEmpty().trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+            val rawCmd = (request.arguments["args"]
+                ?: request.arguments["command"]
+                ?: request.arguments["cmd"]).orEmpty()
+            val args = if (rawCmd.contains("\u001F")) {
+                rawCmd.split("\u001F").filter { it.isNotBlank() }
+            } else {
+                rawCmd.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
             }
             when (WorkspacePathGuard.classifyCommand(args)) {
                 CommandPermissionClass.READ_ONLY -> RiskTier.TIER_0_READ_ONLY

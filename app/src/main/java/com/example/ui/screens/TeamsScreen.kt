@@ -105,6 +105,8 @@ fun TeamsScreen(
     testingEndpointId: String? = null,
     isScanningModels: Boolean = false,
     onUpdateAgentModel: (AgentEntity, String) -> Unit = { _, _ -> },
+    onUpdateAgentAcpScript: (AgentEntity, String) -> Unit = { _, _ -> },
+    onTestAgentAcpScript: (AgentEntity, String, (String) -> Unit) -> Unit = { _, _, _ -> },
     onScanAvailableModels: () -> Unit = {},
     onTestCustomEndpoint: (String) -> Unit = {},
     onDownloadSkillFromUrl: (url: String, optionalName: String, category: String) -> Unit,
@@ -124,8 +126,31 @@ fun TeamsScreen(
     onProbeAllExternalTools: () -> Unit,
     activeWorkspaceName: String = "Starter Project",
     activeWorkspacePath: String = "/files/workspaces/starter",
+    probingMcpSlug: String? = null,
     onInstallMcpTemplate: (template: McpServerTemplate, apiToken: String) -> Unit = { _, _ -> },
+    onStartMcpOAuthLogin: (
+        template: McpServerTemplate?,
+        existingTool: ExternalToolEntity?,
+        endpointUrl: String,
+        clientId: String,
+        clientSecret: String,
+        bearerToken: String
+    ) -> Unit = { tpl, _, _, _, _, token ->
+        if (tpl != null) onInstallMcpTemplate(tpl, token)
+    },
+    onProbeMcpServer: (ExternalToolEntity) -> Unit = {},
+    onDisconnectMcpServer: (ExternalToolEntity) -> Unit = {},
     onAddCustomMcpServer: (name: String, binary: String, args: String, envVar: String, description: String) -> Unit = { _, _, _, _, _ -> },
+    onAddCustomRemoteMcpServer: (
+        name: String,
+        transportType: String,
+        endpointUrl: String,
+        bearerToken: String,
+        clientId: String,
+        customHeaders: String,
+        description: String,
+        startOAuthImmediately: Boolean
+    ) -> Unit = { _, _, _, _, _, _, _, _ -> },
     onUseMcpInChat: (String) -> Unit = {},
     contentPadding: PaddingValues
 ) {
@@ -138,6 +163,7 @@ fun TeamsScreen(
     var teamPendingDelete by remember { mutableStateOf<AgentTeamEntity?>(null) }
     var addAgentTargetTeamId by remember { mutableStateOf<String?>(null) }
     var inspectedAgent by remember { mutableStateOf<AgentEntity?>(null) }
+    var editingAcpAgent by remember { mutableStateOf<AgentEntity?>(null) }
 
     var showDownloadSkillDialog by remember { mutableStateOf(false) }
     var showCreateSkillDialog by remember { mutableStateOf(false) }
@@ -223,14 +249,25 @@ fun TeamsScreen(
                 workspaceName = activeWorkspaceName,
                 workspaceRootPath = activeWorkspacePath,
                 externalTools = externalTools,
-                onSelectTemplate = { tpl ->
-                    if (tpl.envKeyName == null) {
-                        onInstallMcpTemplate(tpl, "")
-                    } else {
+                probingMcpSlug = probingMcpSlug,
+                onQuickOAuthLoginTemplate = { tpl ->
+                    val existing = externalTools.firstOrNull { it.slug == tpl.slug }
+                    if (tpl.transportType == "MCP_TUNNEL" || tpl.transportType == "LOCAL_ENDPOINT") {
                         configuringMcpTemplate = tpl
+                    } else {
+                        onStartMcpOAuthLogin(
+                            tpl,
+                            existing,
+                            existing?.endpointUrl?.ifBlank { tpl.endpointUrl } ?: tpl.endpointUrl,
+                            "",
+                            "",
+                            ""
+                        )
                     }
                 },
                 onConfigureTemplate = { tpl -> configuringMcpTemplate = tpl },
+                onProbeMcpServer = onProbeMcpServer,
+                onDisconnectMcpServer = onDisconnectMcpServer,
                 onOpenCustomMcpDialog = { showCustomMcpDialog = true },
                 onToggleToolEnabled = onToggleExternalToolEnabled,
                 onDeleteTool = onDeleteExternalTool,
@@ -950,6 +987,26 @@ fun TeamsScreen(
                             "ACP=${rt.supportsAcp} · Resume=${rt.supportsSessionResume} · Image=${rt.supportsImageInput} · MCP=${rt.supportsExternalMcpTools}"
                         )
                     }
+                    PrecisionHairlineDivider()
+                    AgentDetailKvRow(
+                        "ACP Protocol Script",
+                        if (agent.customAcpScript.isNotBlank()) "Custom Script Active (${agent.customAcpScript.lines().size} baris)"
+                        else "Default Runtime Template (${agent.runtimeId})"
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = { editingAcpAgent = agent },
+                    shape = RoundedCornerShape(NexaRadius.pill),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = NexaTouchTarget.minSize)
+                        .testTag("teams_edit_agent_acp_script_button")
+                ) {
+                    Text(
+                        if (agent.customAcpScript.isNotBlank()) "Edit Script Protocol ACP (Kustom Aktif)"
+                        else "Edit Script Protocol ACP / CLI"
+                    )
                 }
 
                 Button(
@@ -963,6 +1020,22 @@ fun TeamsScreen(
                 }
             }
         }
+    }
+
+    editingAcpAgent?.let { acpTarget ->
+        AcpProtocolScriptEditorDialog(
+            agent = acpTarget,
+            onSaveScript = { target, newScript ->
+                onUpdateAgentAcpScript(target, newScript)
+                if (inspectedAgent?.id == target.id) {
+                    inspectedAgent = target.copy(customAcpScript = newScript)
+                }
+            },
+            onTestScript = { target, draftScript, onResult ->
+                onTestAgentAcpScript(target, draftScript, onResult)
+            },
+            onDismiss = { editingAcpAgent = null }
+        )
     }
 
     if (showDownloadSkillDialog) {
@@ -1011,12 +1084,18 @@ fun TeamsScreen(
     }
 
     configuringMcpTemplate?.let { tpl ->
+        val existing = externalTools.firstOrNull { it.slug == tpl.slug }
         ConfigureMcpTemplateDialog(
             template = tpl,
+            existingTool = existing,
             workspaceName = activeWorkspaceName,
             onDismiss = { configuringMcpTemplate = null },
-            onConfirm = { token ->
-                onInstallMcpTemplate(tpl, token)
+            onStartOAuthLogin = { endpointUrl, clientId, clientSecret ->
+                onStartMcpOAuthLogin(tpl, existing, endpointUrl, clientId, clientSecret, "")
+                configuringMcpTemplate = null
+            },
+            onSaveTokenOrEndpoint = { endpointUrl, bearerToken ->
+                onStartMcpOAuthLogin(tpl, existing, endpointUrl, "", "", bearerToken)
                 configuringMcpTemplate = null
             }
         )
@@ -1025,7 +1104,11 @@ fun TeamsScreen(
     if (showCustomMcpDialog) {
         AddCustomMcpDialog(
             onDismiss = { showCustomMcpDialog = false },
-            onConfirm = { name, binary, args, envVar, desc ->
+            onConfirmRemote = { name, transportType, endpointUrl, bearerToken, clientId, headers, desc, startOAuth ->
+                onAddCustomRemoteMcpServer(name, transportType, endpointUrl, bearerToken, clientId, headers, desc, startOAuth)
+                showCustomMcpDialog = false
+            },
+            onConfirmStdio = { name, binary, args, envVar, desc ->
                 onAddCustomMcpServer(name, binary, args, envVar, desc)
                 showCustomMcpDialog = false
             }

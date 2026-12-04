@@ -107,6 +107,33 @@ class KeystoreSecretManager(private val context: Context) {
         return "endpoint_api_key_$cleanId"
     }
 
+    fun mcpAccessTokenKey(slug: String): String =
+        "mcp_access_${slug.replace(Regex("[^a-zA-Z0-9._-]"), "_")}"
+
+    fun mcpRefreshTokenKey(slug: String): String =
+        "mcp_refresh_${slug.replace(Regex("[^a-zA-Z0-9._-]"), "_")}"
+
+    fun mcpClientIdKey(slug: String): String =
+        "mcp_client_id_${slug.replace(Regex("[^a-zA-Z0-9._-]"), "_")}"
+
+    fun mcpClientSecretKey(slug: String): String =
+        "mcp_client_secret_${slug.replace(Regex("[^a-zA-Z0-9._-]"), "_")}"
+
+    fun mcpTokenEndpointKey(slug: String): String =
+        "mcp_token_ep_${slug.replace(Regex("[^a-zA-Z0-9._-]"), "_")}"
+
+    fun mcpRevocationEndpointKey(slug: String): String =
+        "mcp_revoke_ep_${slug.replace(Regex("[^a-zA-Z0-9._-]"), "_")}"
+
+    fun deleteMcpSecrets(slug: String) {
+        deleteSecret(mcpAccessTokenKey(slug))
+        deleteSecret(mcpRefreshTokenKey(slug))
+        deleteSecret(mcpClientIdKey(slug))
+        deleteSecret(mcpClientSecretKey(slug))
+        deleteSecret(mcpTokenEndpointKey(slug))
+        deleteSecret(mcpRevocationEndpointKey(slug))
+    }
+
     fun saveSecret(secretKey: String, plaintext: String) {
         val safeName = sanitizeSecretName(secretKey)
         val trimmed = plaintext.trim()

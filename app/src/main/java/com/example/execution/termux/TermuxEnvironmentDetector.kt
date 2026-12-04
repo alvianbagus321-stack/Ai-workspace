@@ -122,4 +122,25 @@ class TermuxEnvironmentDetector(private val context: Context) {
         )
         ContextCompat.startForegroundService(context, intent)
     }
+
+    /**
+     * Installs and starts the loopback bridge in 1 click via RUN_COMMAND if permission is granted,
+     * falling back to starting ~/.nexa-bridge/start.sh or returning failure so caller can copy & open Termux.
+     */
+    fun setupAndStartBridgeViaRunCommand(onePasteCommand: String): Result<Unit> = runCatching {
+        val hasPerm = ContextCompat.checkSelfPermission(
+            context,
+            PERMISSION_RUN_COMMAND
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasPerm) {
+            throw SecurityException("Grant Termux RUN_COMMAND permission first.")
+        }
+        val intent = buildRunCommandIntent(
+            executablePath = "/data/data/com.termux/files/usr/bin/bash",
+            arguments = arrayOf("-c", onePasteCommand),
+            workingDirectory = "/data/data/com.termux/files/home",
+            background = false
+        )
+        ContextCompat.startForegroundService(context, intent)
+    }
 }

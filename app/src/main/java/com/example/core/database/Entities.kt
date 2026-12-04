@@ -37,7 +37,8 @@ data class AgentRuntimeEntity(
     val supportsSessionResume: Boolean = false,
     val supportsImageInput: Boolean = false,
     val supportsExternalMcpTools: Boolean = false,
-    val statusNote: String = ""
+    val statusNote: String = "",
+    val customAcpScript: String = ""
 )
 
 @Entity(
@@ -82,6 +83,7 @@ data class AgentEntity(
     val instructions: String = "",
     val permissionMode: String = "WORKSPACE_ONLY", // DeviceAccessMode.name
     val customEndpointId: String? = null,
+    val customAcpScript: String = "",
     val status: String = "IDLE", // AgentStatus.name
     val currentTaskId: String? = null,
     val sessionId: String? = null,
@@ -262,6 +264,11 @@ data class ExternalToolEntity(
     val installedInTermux: Boolean = false,
     val detectedPath: String? = null,
     val installedByAgent: String? = null,
+    val transportType: String = "STDIO", // REMOTE_OAUTH, REMOTE_HTTP, MCP_TUNNEL, STDIO
+    val endpointUrl: String? = null,
+    val oauthStatus: String = "NONE", // NONE, PENDING, CONNECTED, EXPIRED, ERROR
+    val oauthAccountLabel: String? = null,
+    val discoveredToolsCsv: String = "",
     val sharedWithAllAgents: Boolean = true,
     val enabled: Boolean = true,
     val createdAt: Long = System.currentTimeMillis(),

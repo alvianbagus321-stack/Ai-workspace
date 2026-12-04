@@ -116,6 +116,7 @@ fun SetupOnboardingScreen(
     onRefreshBridge: () -> Unit,
     onLaunchTermux: () -> Unit,
     onStartSavedBridgeViaRunCommand: () -> Unit,
+    onOneClickSetupLoopback: ((String) -> Unit) -> Unit = {},
     onGetBridgeOnePasteInstaller: () -> String,
     onSetLinuxEnvironmentMode: (LinuxEnvironmentMode) -> Unit,
     onGetLinuxDistroSetupGuide: () -> String,
@@ -404,6 +405,34 @@ fun SetupOnboardingScreen(
                                     Column(verticalArrangement = Arrangement.spacedBy(NexaSpacing.xs)) {
                                         Button(
                                             onClick = {
+                                                onOneClickSetupLoopback { script ->
+                                                    clipboard.setText(AnnotatedString(script))
+                                                    copiedOnePaste = true
+                                                }
+                                            },
+                                            shape = RoundedCornerShape(NexaRadius.pill),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .defaultMinSize(minHeight = NexaTouchTarget.minSize)
+                                                .testTag("one_click_setup_loopback_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = if (bridgeHealth.connected) Icons.Outlined.Check else Icons.Outlined.RocketLaunch,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(NexaIconSize.xs)
+                                            )
+                                            Spacer(Modifier.width(6.dp))
+                                            Text(
+                                                if (bridgeHealth.connected) {
+                                                    "Loopback Aktif (127.0.0.1:${settings.bridgePort}) · Ketuk untuk Re-Sync"
+                                                } else {
+                                                    "1-Click Setup & Aktifkan Loopback"
+                                                }
+                                            )
+                                        }
+
+                                        OutlinedButton(
+                                            onClick = {
                                                 clipboard.setText(AnnotatedString(onePaste))
                                                 copiedOnePaste = true
                                             },
@@ -456,21 +485,6 @@ fun SetupOnboardingScreen(
                                                 Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(NexaIconSize.xs))
                                                 Spacer(Modifier.width(4.dp))
                                                 Text(if (bridgeHealth.connected) "Connected" else "Probe", maxLines = 1)
-                                            }
-                                        }
-
-                                        if (termuxStatus.isTermuxInstalled && termuxStatus.hasRunCommandPermission && !bridgeHealth.connected) {
-                                            OutlinedButton(
-                                                onClick = onStartSavedBridgeViaRunCommand,
-                                                shape = RoundedCornerShape(NexaRadius.pill),
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .defaultMinSize(minHeight = NexaTouchTarget.minSize)
-                                                    .testTag("setup_autostart_bridge_button")
-                                            ) {
-                                                Icon(Icons.Outlined.PlayArrow, contentDescription = null, modifier = Modifier.size(NexaIconSize.xs))
-                                                Spacer(Modifier.width(6.dp))
-                                                Text("Already Installed? Start Bridge via RUN_COMMAND")
                                             }
                                         }
                                     }

@@ -157,10 +157,35 @@ fun WorkspaceDetailScreen(
     isScanningModels: Boolean = false,
     onUpdateAgentModel: (AgentEntity, String) -> Unit = { _, _ -> },
     onUpdateAgentRuntimeAndEndpoint: (AgentEntity, String, String?) -> Unit = { _, _, _ -> },
+    onUpdateAgentAcpScript: (AgentEntity, String) -> Unit = { _, _ -> },
+    onTestAgentAcpScript: (AgentEntity, String, (String) -> Unit) -> Unit = { _, _, _ -> },
     onScanAvailableModels: () -> Unit = {},
     onTestCustomEndpoint: (String) -> Unit = {},
+    probingMcpSlug: String? = null,
     onInstallMcpTemplate: (McpServerTemplate, String) -> Unit = { _, _ -> },
+    onStartMcpOAuthLogin: (
+        template: McpServerTemplate?,
+        existingTool: ExternalToolEntity?,
+        endpointUrl: String,
+        clientId: String,
+        clientSecret: String,
+        bearerToken: String
+    ) -> Unit = { tpl, _, _, _, _, token ->
+        if (tpl != null) onInstallMcpTemplate(tpl, token)
+    },
+    onProbeMcpServer: (ExternalToolEntity) -> Unit = {},
+    onDisconnectMcpServer: (ExternalToolEntity) -> Unit = {},
     onAddCustomMcp: (name: String, binary: String, args: String, envVar: String, description: String) -> Unit = { _, _, _, _, _ -> },
+    onAddCustomRemoteMcp: (
+        name: String,
+        transportType: String,
+        endpointUrl: String,
+        bearerToken: String,
+        clientId: String,
+        customHeaders: String,
+        description: String,
+        startOAuthImmediately: Boolean
+    ) -> Unit = { _, _, _, _, _, _, _, _ -> },
     onToggleMcpEnabled: (String, Boolean) -> Unit = { _, _ -> },
     onDeleteMcpTool: (ExternalToolEntity) -> Unit = {},
     onClearChat: () -> Unit = {},
@@ -202,6 +227,7 @@ fun WorkspaceDetailScreen(
     var showAgentControlsSheet by remember { mutableStateOf(false) }
     var showAttachmentSheet by remember { mutableStateOf(false) }
     var showModelPickerDialog by remember { mutableStateOf(false) }
+    var editingAcpAgent by remember { mutableStateOf<AgentEntity?>(null) }
 
     val projectDirPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
@@ -470,8 +496,13 @@ fun WorkspaceDetailScreen(
                 workspaceName = workspace.name,
                 workspaceRootPath = workspace.rootPath,
                 externalTools = externalTools,
+                probingMcpSlug = probingMcpSlug,
                 onInstallMcpTemplate = onInstallMcpTemplate,
+                onStartMcpOAuthLogin = onStartMcpOAuthLogin,
+                onProbeMcpServer = onProbeMcpServer,
+                onDisconnectMcpServer = onDisconnectMcpServer,
                 onAddCustomMcp = onAddCustomMcp,
+                onAddCustomRemoteMcp = onAddCustomRemoteMcp,
                 onToggleToolEnabled = onToggleMcpEnabled,
                 onDeleteTool = onDeleteMcpTool,
                 onUseMcpInChat = { samplePrompt ->
@@ -920,6 +951,7 @@ fun WorkspaceDetailScreen(
                     val quickRuntimes = listOf(
                         "rt_antigravity_cli" to "Antigravity CLI",
                         "rt_opencode" to "OpenCode (Debian)",
+                        "rt_custom_acp" to "Custom ACP Script",
                         "rt_custom_api" to "Custom HTTP API"
                     )
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1032,6 +1064,25 @@ fun WorkspaceDetailScreen(
                             .fillMaxWidth()
                             .testTag("custom_model_id_input")
                     )
+
+                    if (!isApiAgent && targetAgentForModel != null) {
+                        OutlinedButton(
+                            onClick = {
+                                editingAcpAgent = targetAgentForModel?.copy(runtimeId = selectedRuntimeDraft)
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("chat_edit_acp_script_button")
+                        ) {
+                            Text(
+                                if (!targetAgentForModel?.customAcpScript.isNullOrBlank()) {
+                                    "Edit Script Protocol ACP (Kustom Aktif)"
+                                } else {
+                                    "Edit Script Protocol ACP / CLI"
+                                }
+                            )
+                        }
+                    }
                 }
             },
             confirmButton = {
@@ -1057,6 +1108,19 @@ fun WorkspaceDetailScreen(
             dismissButton = {
                 TextButton(onClick = { showModelPickerDialog = false }) { Text("Batal") }
             }
+        )
+    }
+
+    editingAcpAgent?.let { acpTarget ->
+        AcpProtocolScriptEditorDialog(
+            agent = acpTarget,
+            onSaveScript = { target, newScript ->
+                onUpdateAgentAcpScript(target, newScript)
+            },
+            onTestScript = { target, draftScript, onResult ->
+                onTestAgentAcpScript(target, draftScript, onResult)
+            },
+            onDismiss = { editingAcpAgent = null }
         )
     }
 }

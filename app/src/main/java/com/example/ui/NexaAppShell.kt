@@ -133,6 +133,7 @@ fun NexaAppRoot(viewModel: NexaViewModel) {
     val testingEndpointId by viewModel.testingEndpointId.collectAsStateWithLifecycle()
     val lastEndpointTestResult by viewModel.lastEndpointTestResult.collectAsStateWithLifecycle()
     val isScanningModels by viewModel.isScanningModels.collectAsStateWithLifecycle()
+    val probingMcpSlug by viewModel.probingMcpSlug.collectAsStateWithLifecycle()
 
     var currentDestination by remember { mutableStateOf(NexaDestination.HOME) }
     var openWorkspaceId by remember { mutableStateOf<String?>(null) }
@@ -168,7 +169,7 @@ fun NexaAppRoot(viewModel: NexaViewModel) {
             }
         }
 
-        val showOnboarding = settings.isHydrated && showSetupWizardManually
+        val showOnboarding = settings.isHydrated && (!settings.onboardingCompleted || showSetupWizardManually)
 
         if (!settings.isHydrated) {
             Box(modifier = Modifier.fillMaxSize()) {
@@ -194,6 +195,7 @@ fun NexaAppRoot(viewModel: NexaViewModel) {
                     onRefreshBridge = viewModel::refreshTermuxAndBridge,
                     onLaunchTermux = viewModel::launchTermux,
                     onStartSavedBridgeViaRunCommand = viewModel::startSavedBridgeViaRunCommand,
+                    onOneClickSetupLoopback = viewModel::oneClickSetupAndActivateLoopback,
                     onGetBridgeOnePasteInstaller = viewModel::getBridgeOnePasteInstaller,
                     onSetLinuxEnvironmentMode = viewModel::setLinuxEnvironmentMode,
                     onGetLinuxDistroSetupGuide = viewModel::getLinuxDistroSetupGuide,
@@ -370,13 +372,48 @@ fun NexaAppRoot(viewModel: NexaViewModel) {
                                     isScanningModels = isScanningModels,
                                     onUpdateAgentModel = viewModel::updateAgentModel,
                                     onUpdateAgentRuntimeAndEndpoint = viewModel::updateAgentRuntimeAndEndpoint,
+                                    onUpdateAgentAcpScript = viewModel::updateAgentAcpScript,
+                                    onTestAgentAcpScript = { ag, draftScript, onResult ->
+                                        viewModel.testAgentAcpScript(ag, draftScript, activeWorkspace.rootPath, onResult)
+                                    },
                                     onScanAvailableModels = viewModel::scanAvailableCliModels,
                                     onTestCustomEndpoint = viewModel::testAndFetchModelsCustomEndpoint,
+                                    probingMcpSlug = probingMcpSlug,
                                     onInstallMcpTemplate = { tpl, apiToken ->
                                         viewModel.installMcpTemplate(activeWorkspace, tpl, apiToken)
                                     },
+                                    onStartMcpOAuthLogin = { tpl, existing, url, clientId, clientSecret, token ->
+                                        viewModel.startMcpOAuthLogin(
+                                            workspace = activeWorkspace,
+                                            template = tpl,
+                                            existingTool = existing,
+                                            customEndpointUrl = url,
+                                            clientIdInput = clientId,
+                                            clientSecretInput = clientSecret,
+                                            bearerTokenInput = token
+                                        )
+                                    },
+                                    onProbeMcpServer = { tool ->
+                                        viewModel.probeRemoteMcpTools(activeWorkspace, tool)
+                                    },
+                                    onDisconnectMcpServer = { tool ->
+                                        viewModel.disconnectAndRevokeMcp(activeWorkspace, tool)
+                                    },
                                     onAddCustomMcp = { name, binary, args, envVar, desc ->
                                         viewModel.addCustomMcpServer(activeWorkspace, name, binary, args, envVar, desc)
+                                    },
+                                    onAddCustomRemoteMcp = { name, transport, url, token, clientId, headers, desc, startOAuth ->
+                                        viewModel.addCustomRemoteMcpServer(
+                                            workspace = activeWorkspace,
+                                            name = name,
+                                            transportType = transport,
+                                            endpointUrl = url,
+                                            bearerToken = token,
+                                            clientId = clientId,
+                                            customHeaders = headers,
+                                            description = desc,
+                                            startOAuthImmediately = startOAuth
+                                        )
                                     },
                                     onToggleMcpEnabled = { id, enabled ->
                                         viewModel.toggleExternalToolEnabled(id, enabled)
@@ -535,6 +572,15 @@ fun NexaAppRoot(viewModel: NexaViewModel) {
                                             testingEndpointId = testingEndpointId,
                                             isScanningModels = isScanningModels,
                                             onUpdateAgentModel = viewModel::updateAgentModel,
+                                            onUpdateAgentAcpScript = viewModel::updateAgentAcpScript,
+                                            onTestAgentAcpScript = { ag, draftScript, onResult ->
+                                                viewModel.testAgentAcpScript(
+                                                    agent = ag,
+                                                    draftScript = draftScript,
+                                                    workspaceDir = defaultWorkspace?.rootPath ?: "",
+                                                    onResult = onResult
+                                                )
+                                            },
                                             onScanAvailableModels = viewModel::scanAvailableCliModels,
                                             onTestCustomEndpoint = viewModel::testAndFetchModelsCustomEndpoint,
                                             onDownloadSkillFromUrl = viewModel::downloadSkillFromUrl,
@@ -554,11 +600,42 @@ fun NexaAppRoot(viewModel: NexaViewModel) {
                                             onProbeAllExternalTools = viewModel::probeAllExternalTools,
                                             activeWorkspaceName = defaultWorkspace?.name ?: "Starter Project",
                                             activeWorkspacePath = defaultWorkspace?.rootPath ?: "/files/workspaces/starter",
+                                            probingMcpSlug = probingMcpSlug,
                                             onInstallMcpTemplate = { tpl, apiToken ->
                                                 viewModel.installMcpTemplate(defaultWorkspace, tpl, apiToken)
                                             },
+                                            onStartMcpOAuthLogin = { tpl, existing, url, clientId, clientSecret, token ->
+                                                viewModel.startMcpOAuthLogin(
+                                                    workspace = defaultWorkspace,
+                                                    template = tpl,
+                                                    existingTool = existing,
+                                                    customEndpointUrl = url,
+                                                    clientIdInput = clientId,
+                                                    clientSecretInput = clientSecret,
+                                                    bearerTokenInput = token
+                                                )
+                                            },
+                                            onProbeMcpServer = { tool ->
+                                                viewModel.probeRemoteMcpTools(defaultWorkspace, tool)
+                                            },
+                                            onDisconnectMcpServer = { tool ->
+                                                viewModel.disconnectAndRevokeMcp(defaultWorkspace, tool)
+                                            },
                                             onAddCustomMcpServer = { name, binary, args, envVar, desc ->
                                                 viewModel.addCustomMcpServer(defaultWorkspace, name, binary, args, envVar, desc)
+                                            },
+                                            onAddCustomRemoteMcpServer = { name, transport, url, token, clientId, headers, desc, startOAuth ->
+                                                viewModel.addCustomRemoteMcpServer(
+                                                    workspace = defaultWorkspace,
+                                                    name = name,
+                                                    transportType = transport,
+                                                    endpointUrl = url,
+                                                    bearerToken = token,
+                                                    clientId = clientId,
+                                                    customHeaders = headers,
+                                                    description = desc,
+                                                    startOAuthImmediately = startOAuth
+                                                )
                                             },
                                             onUseMcpInChat = { prompt ->
                                                 viewModel.openOrCreateChatWorkspace { wsId ->
@@ -616,6 +693,7 @@ fun NexaAppRoot(viewModel: NexaViewModel) {
                                             onRotateBridgeToken = viewModel::rotateBridgeToken,
                                             onLaunchTermux = viewModel::launchTermux,
                                             onStartSavedBridgeViaRunCommand = viewModel::startSavedBridgeViaRunCommand,
+                                            onOneClickSetupLoopback = viewModel::oneClickSetupAndActivateLoopback,
                                             onConnectWirelessAdb = viewModel::connectWirelessAdb,
                                             onPairWirelessAdb = viewModel::pairWirelessAdb,
                                             onLaunchShizuku = viewModel::launchShizukuApp,

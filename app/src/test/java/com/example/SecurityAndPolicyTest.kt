@@ -242,6 +242,168 @@ class SecurityAndPolicyTest {
             TermuxBridgeClient.wrapForLinuxEnvironment(adbHostArgs, LinuxEnvironmentMode.PROOT_DEBIAN)
         )
     }
+
+    @Test
+    fun `nexa plan parser parses inline JSON tool call blocks and bash blocks emitted by custom models`() {
+        val targetAgent = com.example.core.database.AgentEntity(
+            id = "agent_test_api",
+            teamId = "team_android_dev",
+            name = "test",
+            role = "DEVELOPER",
+            runtimeId = "rt_custom_api",
+            customEndpointId = "ep_mercury",
+            modelLabel = "mercury-3",
+            instructions = "Developer"
+        )
+        val agents = listOf(targetAgent)
+
+        val rawMercuryOutput = """
+            Saya akan langsung cek status Termux bridge dan jalankan perintah verifikasi.
+            Saya panggil beberapa tool secara berurutan:
+
+            1. **Cek status Termux bridge & kemampuan runtime**:
+            ```json
+            {"type":"tool","tool":"device.get_runtime_capabilities","arguments":{}}
+            ```
+
+            2. **Cek direktori aktif (pwd)**:
+            ```json
+            {"type":"tool","tool":"terminal.execute","arguments":{"args":"pwd"}}
+            ```
+
+            3. **Cek identitas user (whoami)**:
+            ```json
+            {"type":"tool","tool":"terminal.execute","arguments":{"args":"whoami"}}
+            ```
+
+            4. **List isi folder Download**:
+            ```json
+            {"type":"tool","tool":"terminal.execute","arguments":{"args":"ls -la ${'$'}HOME/Download"}}
+            ```
+        """.trimIndent()
+
+        val parsed = com.example.orchestration.NexaPlanParser.parseCoordinatorResponse(rawMercuryOutput, agents, targetAgent)
+        org.junit.Assert.assertNotNull(parsed)
+        assertEquals(4, parsed!!.delegations.size)
+        assertEquals("device.get_runtime_capabilities", parsed.delegations[0].toolId)
+        assertEquals("terminal.execute", parsed.delegations[1].toolId)
+        assertEquals("pwd", parsed.delegations[1].arguments["args"])
+        assertEquals("terminal.execute", parsed.delegations[2].toolId)
+        assertEquals("whoami", parsed.delegations[2].arguments["args"])
+        assertEquals("ls -la \$HOME/Download", parsed.delegations[3].arguments["args"])
+        assertTrue(parsed.delegations.all { it.agentId == targetAgent.id })
+
+        val rawBashOutput = """
+            Sekarang saya coba cek shell dasar supaya kita tahu lokasinya:
+            ```bash
+            pwd
+            whoami
+            ls -la ~/Download
+            ```
+            Mohon approve prompt izin yang muncul supaya perintah ini benar-benar jalan.
+        """.trimIndent()
+        val parsedBash = com.example.orchestration.NexaPlanParser.parseCoordinatorResponse(rawBashOutput, agents, targetAgent)
+        org.junit.Assert.assertNotNull(parsedBash)
+        assertEquals(3, parsedBash!!.delegations.size)
+        assertEquals("terminal.execute", parsedBash.delegations[0].toolId)
+        assertEquals("pwd", parsedBash.delegations[0].arguments["args"])
+        assertEquals("whoami", parsedBash.delegations[1].arguments["args"])
+        assertEquals("ls -la ~/Download", parsedBash.delegations[2].arguments["args"])
+    }
+
+    @Test
+    fun `full access permission preset auto-approves read-only and shell commands including whoami and HOME expansion`() {
+        val policy = DevicePermissionPolicy()
+        val termTool = DeviceToolRegistry.find("terminal.execute")!!
+
+        val whoamiReq = ToolCallRequest(
+            toolCallId = "tc_whoami",
+            agentId = "agent_test_api",
+            agentName = "test",
+            workspaceId = "ws_1",
+            taskId = "task_1",
+            toolId = "terminal.execute",
+            arguments = mapOf("args" to "whoami"),
+            requestedScope = "terminal",
+            reason = "Check user identity"
+        )
+        assertEquals(CommandPermissionClass.READ_ONLY, WorkspacePathGuard.classifyCommand(listOf("whoami")))
+        val decision = policy.evaluate(
+            request = whoamiReq,
+            definition = termTool,
+            activeMode = DeviceAccessMode.WORKSPACE_ONLY,
+            permissionPreset = com.example.core.model.AgentPermissionPreset.FULL_ACCESS
+        )
+        assertTrue(decision is PolicyDecision.AllowImmediately)
+
+        val homeLsReq = whoamiReq.copy(
+            toolCallId = "tc_ls_home",
+            arguments = mapOf("args" to "ls -la \$HOME/Download")
+        )
+        val homeDecision = policy.evaluate(
+            request = homeLsReq,
+            definition = termTool,
+            activeMode = DeviceAccessMode.WORKSPACE_ONLY,
+            permissionPreset = com.example.core.model.AgentPermissionPreset.FULL_ACCESS
+        )
+        assertTrue(homeDecision is PolicyDecision.AllowImmediately)
+    }
+
+    @Test
+    fun `acp protocol script templates build executable runner script with placeholder substitution`() {
+        val customScript = """
+            cd "{{WORKDIR}}" 2>/dev/null || true
+            echo "Agent={{AGENT_NAME}} Model={{MODEL}} Prompt={{PROMPT}}"
+        """.trimIndent()
+        val runner = com.example.execution.acp.AcpProtocolScriptTemplates.buildExecutableRunnerScript(customScript)
+        assertTrue(runner.contains("export NEXA_PROMPT=\"\$1\""))
+        assertTrue(runner.contains("export NEXA_WORKDIR=\"\$2\""))
+        assertTrue(runner.contains("export NEXA_MODE=\"\$3\""))
+        assertTrue(runner.contains("export NEXA_MODEL=\"\$4\""))
+        assertTrue(runner.contains("export NEXA_AGENT_NAME=\"\$5\""))
+        assertTrue(runner.contains("\$NEXA_PROMPT"))
+        assertTrue(runner.contains("\$NEXA_WORKDIR"))
+
+        // Verify Easy Variable Builder generates script and round-trips back to AcpVisualBuilderConfig
+        val builderCfg = com.example.execution.acp.AcpVisualBuilderConfig(
+            useDistroLogin = true,
+            distroCommand = "proot-distro login debian --shared-tmp --",
+            cliBinary = "opencode run",
+            useAcpJsonRpc = false,
+            promptFlag = "--",
+            modelFlag = "-m",
+            extraArgs = "--yes"
+        )
+        val generated = com.example.execution.acp.AcpProtocolScriptTemplates.generateScriptFromBuilder(builderCfg)
+        assertTrue(generated.contains("proot-distro login debian --shared-tmp --"))
+        assertTrue(generated.contains("opencode run -m \"\$MODEL\" --yes -- \"\$PROMPT\""))
+
+        val parsedBack = com.example.execution.acp.AcpProtocolScriptTemplates.parseBuilderConfigFromScript(generated, "rt_opencode")
+        assertEquals(true, parsedBack.useDistroLogin)
+        assertEquals("proot-distro login debian --shared-tmp --", parsedBack.distroCommand)
+        assertEquals("opencode run", parsedBack.cliBinary)
+        assertEquals("--", parsedBack.promptFlag)
+        assertEquals("-m", parsedBack.modelFlag)
+        assertEquals("--yes", parsedBack.extraArgs)
+
+        val preview = com.example.execution.acp.AcpProtocolScriptTemplates.buildCommandPreviewSummary(parsedBack)
+        assertTrue(preview.contains("proot-distro login debian --shared-tmp -- opencode run -m \"<MODEL>\" --yes -- \"<PROMPT>\""))
+    }
+
+    @Test
+    fun `remote mcp client allows local HTTP loopback endpoints and remote HTTPS while rejecting remote cleartext HTTP`() {
+        val client = com.example.execution.mcp.RemoteMcpClient()
+        assertTrue(client.isAllowedMcpUrl("http://127.0.0.1:3000/mcp"))
+        assertTrue(client.isAllowedMcpUrl("http://127.0.0.1:8080/mcp"))
+        assertTrue(client.isAllowedMcpUrl("http://localhost:8000/sse"))
+        assertTrue(client.isAllowedMcpUrl("http://0.0.0.0:4000/mcp"))
+        assertTrue(client.isAllowedMcpUrl("http://10.0.2.2:3000/mcp"))
+        assertTrue(client.isAllowedMcpUrl("https://mcp.canva.com/mcp"))
+        assertFalse(client.isAllowedMcpUrl("http://evil.example.com/mcp"))
+        assertFalse(client.isAllowedMcpUrl("ftp://127.0.0.1:3000/mcp"))
+    }
 }
+
+
 
 

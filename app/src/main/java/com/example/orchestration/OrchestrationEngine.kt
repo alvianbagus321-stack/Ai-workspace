@@ -270,9 +270,7 @@ class OrchestrationEngine(
                     lowerGoal.startsWith("run:") ||
                     lowerGoal.startsWith("terminal:")
                 val isManualParallelSplit = trimmedGoal.contains("||") && agents.size > 1
-                val isDirectNonCoordTarget = (explicitAgent != null && explicitAgent.role != AgentRole.COORDINATOR.name) ||
-                    (mentionedAgent != null && mentionedAgent.role != AgentRole.COORDINATOR.name)
-                val useFastPath = isDirectTerminalPrefix || isManualParallelSplit || isAllSquadMode || isDirectNonCoordTarget
+                val useFastPath = isDirectTerminalPrefix || isManualParallelSplit || isAllSquadMode
 
                 val plannedTasks = mutableListOf<TaskEntity>()
                 val taskSpecs = ConcurrentHashMap<String, DelegatedTaskSpec>()

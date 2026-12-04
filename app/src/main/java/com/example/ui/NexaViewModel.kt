@@ -66,6 +66,8 @@ import com.example.core.model.ApiProviderFormat
 import com.example.core.model.TaskPriority
 import com.example.execution.api.CustomApiEndpointClient
 import com.example.execution.api.EndpointTestResult
+import com.example.execution.mcp.PendingMcpOAuthSession
+import com.example.execution.mcp.RemoteMcpClient
 import com.example.orchestration.AgentHandoffPackage
 import com.example.orchestration.FeasibilityMatrixProvider
 import com.example.orchestration.OrchestrationEngine
@@ -75,6 +77,7 @@ import com.example.orchestration.SteeringInstructionRecord
 import com.example.orchestration.SteeringType
 import com.example.orchestration.StopAllReport
 import com.example.orchestration.WorkspaceCheckpointSnapshot
+import com.example.ui.screens.BuiltInMcpTemplates
 import com.example.ui.screens.McpServerTemplate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -129,6 +132,7 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
     private val antigravityAdapter = AntigravityRuntimeAdapter()
     private val openCodeAdapter = OpenCodeRuntimeAdapter()
     val customApiClient = CustomApiEndpointClient()
+    val remoteMcpClient = RemoteMcpClient()
 
     val toolBroker = DeviceToolBroker(
         context = appContext,
@@ -141,7 +145,8 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
         skillRepositoryManager = skillRepositoryManager,
         elevatedBridgeManager = elevatedBridgeManager,
         secretManager = secretManager,
-        customApiClient = customApiClient
+        customApiClient = customApiClient,
+        remoteMcpClient = remoteMcpClient
     )
 
     val orchestrationEngine = OrchestrationEngine(
@@ -255,6 +260,12 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _isScanningModels = MutableStateFlow(false)
     val isScanningModels: StateFlow<Boolean> = _isScanningModels.asStateFlow()
+
+    private val _probingMcpSlug = MutableStateFlow<String?>(null)
+    val probingMcpSlug: StateFlow<String?> = _probingMcpSlug.asStateFlow()
+
+    private val _pendingMcpOAuthSession = MutableStateFlow<PendingMcpOAuthSession?>(null)
+    val pendingMcpOAuthSession: StateFlow<PendingMcpOAuthSession?> = _pendingMcpOAuthSession.asStateFlow()
 
     val feasibilityMatrix: StateFlow<List<FeasibilityMatrixItem>> = combine(
         termuxStatus,
@@ -924,37 +935,419 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
         template: McpServerTemplate,
         apiToken: String
     ) {
+        startMcpOAuthLogin(
+            workspace = workspace,
+            template = template,
+            existingTool = null,
+            customEndpointUrl = template.endpointUrl,
+            clientIdInput = "",
+            clientSecretInput = "",
+            bearerTokenInput = apiToken
+        )
+    }
+
+    fun startMcpOAuthLogin(
+        workspace: WorkspaceEntity?,
+        template: McpServerTemplate?,
+        existingTool: ExternalToolEntity?,
+        customEndpointUrl: String = "",
+        clientIdInput: String = "",
+        clientSecretInput: String = "",
+        bearerTokenInput: String = ""
+    ) {
         viewModelScope.launch {
-            val existing = repository.getExternalToolBySlug(template.slug)
-            val envDesc = if (template.envKeyName != null && apiToken.isNotBlank()) {
-                " [${template.envKeyName} configured]"
-            } else ""
+            val slug = existingTool?.slug ?: template?.slug ?: return@launch
+            val name = existingTool?.name ?: template?.name ?: slug
+            val endpointUrl = customEndpointUrl.trim().ifBlank {
+                existingTool?.endpointUrl?.ifBlank { template?.endpointUrl.orEmpty() }
+                    ?: template?.endpointUrl.orEmpty()
+            }
+            val transportType = existingTool?.transportType?.takeIf { it != "STDIO" }
+                ?: template?.transportType
+                ?: if (endpointUrl.isNotBlank()) "REMOTE_OAUTH" else "STDIO"
+
+            if (clientIdInput.isNotBlank()) {
+                secretManager.saveSecret(secretManager.mcpClientIdKey(slug), clientIdInput.trim())
+            }
+            if (clientSecretInput.isNotBlank()) {
+                secretManager.saveSecret(secretManager.mcpClientSecretKey(slug), clientSecretInput.trim())
+            }
+
+            val existing = existingTool ?: repository.getExternalToolBySlug(slug)
+
+            // Direct token / tunnel setup without browser redirect
+            if (bearerTokenInput.isNotBlank() || (transportType == "MCP_TUNNEL" && clientIdInput.isBlank() && template?.transportType == "MCP_TUNNEL")) {
+                if (bearerTokenInput.isNotBlank()) {
+                    secretManager.saveSecret(secretManager.mcpAccessTokenKey(slug), bearerTokenInput.trim())
+                }
+                val savedEntity = ExternalToolEntity(
+                    id = existing?.id ?: "mcp_${slug.replace(Regex("[^a-z0-9]+"), "_")}",
+                    name = name,
+                    slug = slug,
+                    category = "MCP Server",
+                    binaryCommand = if (endpointUrl.isNotBlank()) "https" else (template?.command ?: existing?.binaryCommand ?: "npx"),
+                    defaultArgs = if (endpointUrl.isNotBlank()) endpointUrl else (template?.args ?: existing?.defaultArgs ?: ""),
+                    installCommand = template?.installCommand ?: existing?.installCommand ?: "",
+                    skillUrl = existing?.skillUrl,
+                    description = template?.description ?: existing?.description ?: "Remote MCP Server ($endpointUrl)",
+                    installedInTermux = true,
+                    detectedPath = endpointUrl.ifBlank { existing?.detectedPath },
+                    installedByAgent = if (bearerTokenInput.isNotBlank()) {
+                        "TOKEN=${secretManager.redactPreview(bearerTokenInput.trim())}"
+                    } else existing?.installedByAgent,
+                    sharedWithAllAgents = true,
+                    enabled = true,
+                    transportType = transportType,
+                    endpointUrl = endpointUrl,
+                    oauthStatus = "CONNECTED",
+                    oauthAccountLabel = if (bearerTokenInput.isNotBlank()) "Token Active" else "Tunnel Active",
+                    discoveredToolsCsv = existing?.discoveredToolsCsv.orEmpty()
+                )
+                repository.upsertExternalTool(savedEntity)
+                val targetWorkspace = workspace ?: workspaces.value.firstOrNull()
+                if (targetWorkspace != null) {
+                    writeWorkspaceMcpJson(targetWorkspace)
+                    refreshWorkspaceFiles(targetWorkspace.rootPath)
+                }
+                if (endpointUrl.isNotBlank()) {
+                    probeRemoteMcpTools(targetWorkspace, savedEntity)
+                } else {
+                    _toastBanner.value = "MCP '$name' diaktifkan."
+                }
+                return@launch
+            }
+
+            if (endpointUrl.isBlank()) {
+                _toastBanner.value = "Endpoint URL MCP tidak boleh kosong."
+                return@launch
+            }
+
+            _probingMcpSlug.value = slug
+            try {
+                val savedClientId = clientIdInput.trim().ifBlank {
+                    secretManager.getSecret(secretManager.mcpClientIdKey(slug)).orEmpty()
+                }
+                val savedClientSecret = clientSecretInput.trim().ifBlank {
+                    secretManager.getSecret(secretManager.mcpClientSecretKey(slug))
+                }
+                val prepResult = remoteMcpClient.prepareOAuthSession(
+                    slug = slug,
+                    serverName = name,
+                    endpointUrl = endpointUrl,
+                    existingClientId = savedClientId,
+                    existingClientSecret = savedClientSecret,
+                    fallbackAuthEndpoint = template?.oauthAuthorizeUrl,
+                    fallbackTokenEndpoint = template?.oauthTokenUrl,
+                    fallbackScopes = template?.oauthScopes
+                        ?.split(Regex("\\s+"))
+                        ?.filter { it.isNotBlank() }
+                        .orEmpty()
+                )
+                if (prepResult.isFailure) {
+                    _toastBanner.value = prepResult.exceptionOrNull()?.message
+                        ?: "Gagal menyiapkan sesi OAuth untuk $name."
+                    return@launch
+                }
+
+                val session = prepResult.getOrThrow()
+                _pendingMcpOAuthSession.value = session
+                secretManager.saveSecret(secretManager.mcpClientIdKey(slug), session.clientId)
+                session.clientSecret?.takeIf { it.isNotBlank() }?.let {
+                    secretManager.saveSecret(secretManager.mcpClientSecretKey(slug), it)
+                }
+                secretManager.saveSecret(secretManager.mcpTokenEndpointKey(slug), session.tokenEndpoint)
+                session.revocationEndpoint?.takeIf { it.isNotBlank() }?.let {
+                    secretManager.saveSecret(secretManager.mcpRevocationEndpointKey(slug), it)
+                }
+
+                val pendingEntity = ExternalToolEntity(
+                    id = existing?.id ?: "mcp_${slug.replace(Regex("[^a-z0-9]+"), "_")}",
+                    name = name,
+                    slug = slug,
+                    category = "MCP Server",
+                    binaryCommand = "https",
+                    defaultArgs = endpointUrl,
+                    installCommand = "",
+                    skillUrl = existing?.skillUrl,
+                    description = template?.description ?: existing?.description ?: "OAuth 2.1 Remote MCP ($endpointUrl)",
+                    installedInTermux = true,
+                    detectedPath = endpointUrl,
+                    installedByAgent = existing?.installedByAgent,
+                    sharedWithAllAgents = true,
+                    enabled = true,
+                    transportType = "REMOTE_OAUTH",
+                    endpointUrl = endpointUrl,
+                    oauthStatus = "PENDING",
+                    oauthAccountLabel = "Menunggu Login Browser",
+                    discoveredToolsCsv = existing?.discoveredToolsCsv.orEmpty()
+                )
+                repository.upsertExternalTool(pendingEntity)
+                val targetWorkspace = workspace ?: workspaces.value.firstOrNull()
+                if (targetWorkspace != null) {
+                    writeWorkspaceMcpJson(targetWorkspace)
+                    refreshWorkspaceFiles(targetWorkspace.rootPath)
+                }
+
+                val openRes = intentController.openUrl(session.authorizationUrl)
+                if (openRes.isSuccess) {
+                    _toastBanner.value = "Membuka login OAuth '$name' di browser..."
+                } else {
+                    _toastBanner.value = "Gagal membuka browser OAuth: ${openRes.exceptionOrNull()?.message}"
+                }
+            } finally {
+                _probingMcpSlug.value = null
+            }
+        }
+    }
+
+    fun handleOAuthCallbackUri(uri: Uri) {
+        viewModelScope.launch {
+            val pending = _pendingMcpOAuthSession.value
+            if (pending == null) {
+                val err = uri.getQueryParameter("error_description") ?: uri.getQueryParameter("error")
+                _toastBanner.value = if (!err.isNullOrBlank()) {
+                    "OAuth dibatalkan: $err"
+                } else {
+                    "Callback OAuth diterima, tetapi tidak ada sesi login MCP yang sedang menunggu."
+                }
+                return@launch
+            }
+
+            _probingMcpSlug.value = pending.slug
+            try {
+                val tokenResult = remoteMcpClient.exchangeAuthorizationCode(pending, uri)
+                _pendingMcpOAuthSession.value = null
+                val existing = repository.getExternalToolBySlug(pending.slug)
+
+                if (tokenResult.isFailure) {
+                    val errMsg = tokenResult.exceptionOrNull()?.message ?: "Pertukaran kode OAuth gagal."
+                    if (existing != null) {
+                        repository.upsertExternalTool(
+                            existing.copy(
+                                oauthStatus = "ERROR",
+                                oauthAccountLabel = "Login Gagal"
+                            )
+                        )
+                    }
+                    _toastBanner.value = errMsg
+                    return@launch
+                }
+
+                val tokens = tokenResult.getOrThrow()
+                secretManager.saveSecret(secretManager.mcpAccessTokenKey(pending.slug), tokens.accessToken)
+                tokens.refreshToken?.takeIf { it.isNotBlank() }?.let {
+                    secretManager.saveSecret(secretManager.mcpRefreshTokenKey(pending.slug), it)
+                }
+
+                val probe = remoteMcpClient.initializeAndListTools(
+                    endpointUrl = pending.endpointUrl,
+                    bearerToken = tokens.accessToken
+                )
+                val discoveredCsv = probe.tools.joinToString(",") { it.name }
+
+                if (existing != null) {
+                    val updated = existing.copy(
+                        enabled = true,
+                        installedInTermux = true,
+                        oauthStatus = "CONNECTED",
+                        oauthAccountLabel = "OAuth Connected",
+                        discoveredToolsCsv = discoveredCsv.ifBlank { existing.discoveredToolsCsv },
+                        installedByAgent = "OAUTH=${secretManager.redactPreview(tokens.accessToken)}"
+                    )
+                    repository.upsertExternalTool(updated)
+                }
+
+                workspaces.value.firstOrNull()?.let { ws ->
+                    writeWorkspaceMcpJson(ws)
+                    refreshWorkspaceFiles(ws.rootPath)
+                }
+
+                _toastBanner.value = if (probe.tools.isNotEmpty()) {
+                    "OAuth '${existing?.name ?: pending.slug}' berhasil! (${probe.tools.size} tool MCP siap dipakai)"
+                } else {
+                    "OAuth '${existing?.name ?: pending.slug}' berhasil terhubung!"
+                }
+            } finally {
+                _probingMcpSlug.value = null
+            }
+        }
+    }
+
+    fun probeRemoteMcpTools(workspace: WorkspaceEntity?, tool: ExternalToolEntity) {
+        viewModelScope.launch {
+            val endpointUrl = tool.endpointUrl.orEmpty().trim().ifBlank { tool.defaultArgs.trim() }
+            if (!endpointUrl.startsWith("http://") && !endpointUrl.startsWith("https://")) {
+                probeExternalTool(tool)
+                return@launch
+            }
+            _probingMcpSlug.value = tool.slug
+            try {
+                var accessToken = secretManager.getSecret(secretManager.mcpAccessTokenKey(tool.slug))
+                val customHeaders = parseCustomHeaderPair(tool.installedByAgent)
+                var res = remoteMcpClient.initializeAndListTools(
+                    endpointUrl = endpointUrl,
+                    bearerToken = accessToken,
+                    customHeaders = customHeaders
+                )
+                if (res.requiresOAuth && !accessToken.isNullOrBlank()) {
+                    val refreshToken = secretManager.getSecret(secretManager.mcpRefreshTokenKey(tool.slug))
+                    val tokenEndpoint = secretManager.getSecret(secretManager.mcpTokenEndpointKey(tool.slug))
+                    val clientId = secretManager.getSecret(secretManager.mcpClientIdKey(tool.slug))
+                    val clientSecret = secretManager.getSecret(secretManager.mcpClientSecretKey(tool.slug))
+                    if (!refreshToken.isNullOrBlank() && !tokenEndpoint.isNullOrBlank() && !clientId.isNullOrBlank()) {
+                        val refreshed = remoteMcpClient.refreshAccessToken(
+                            tokenEndpoint = tokenEndpoint,
+                            clientId = clientId,
+                            refreshToken = refreshToken,
+                            clientSecret = clientSecret
+                        )
+                        if (refreshed.isSuccess) {
+                            val newTokens = refreshed.getOrThrow()
+                            accessToken = newTokens.accessToken
+                            secretManager.saveSecret(secretManager.mcpAccessTokenKey(tool.slug), newTokens.accessToken)
+                            res = remoteMcpClient.initializeAndListTools(
+                                endpointUrl = endpointUrl,
+                                bearerToken = accessToken,
+                                customHeaders = customHeaders
+                            )
+                        }
+                    }
+                }
+
+                val csv = res.tools.joinToString(",") { it.name }
+                val newStatus = when {
+                    res.connected -> "CONNECTED"
+                    res.requiresOAuth -> "EXPIRED"
+                    else -> tool.oauthStatus
+                }
+                repository.upsertExternalTool(
+                    tool.copy(
+                        installedInTermux = res.connected,
+                        oauthStatus = newStatus,
+                        discoveredToolsCsv = csv.ifBlank { tool.discoveredToolsCsv }
+                    )
+                )
+                val targetWorkspace = workspace ?: workspaces.value.firstOrNull()
+                if (targetWorkspace != null) {
+                    writeWorkspaceMcpJson(targetWorkspace)
+                    refreshWorkspaceFiles(targetWorkspace.rootPath)
+                }
+                _toastBanner.value = res.message
+            } finally {
+                _probingMcpSlug.value = null
+            }
+        }
+    }
+
+    fun disconnectAndRevokeMcp(workspace: WorkspaceEntity?, tool: ExternalToolEntity) {
+        viewModelScope.launch {
+            _probingMcpSlug.value = tool.slug
+            try {
+                val accessToken = secretManager.getSecret(secretManager.mcpAccessTokenKey(tool.slug))
+                val revocationUrl = secretManager.getSecret(secretManager.mcpRevocationEndpointKey(tool.slug))
+                val clientId = secretManager.getSecret(secretManager.mcpClientIdKey(tool.slug))
+                if (!accessToken.isNullOrBlank()) {
+                    remoteMcpClient.revokeTokenBestEffort(
+                        revocationEndpoint = revocationUrl,
+                        token = accessToken,
+                        clientId = clientId
+                    )
+                }
+                secretManager.deleteMcpSecrets(tool.slug)
+                repository.upsertExternalTool(
+                    tool.copy(
+                        enabled = false,
+                        installedInTermux = false,
+                        installedByAgent = null,
+                        oauthStatus = "NONE",
+                        oauthAccountLabel = null,
+                        discoveredToolsCsv = ""
+                    )
+                )
+                val targetWorkspace = workspace ?: workspaces.value.firstOrNull()
+                if (targetWorkspace != null) {
+                    writeWorkspaceMcpJson(targetWorkspace)
+                    refreshWorkspaceFiles(targetWorkspace.rootPath)
+                }
+                _toastBanner.value = "Akses OAuth / Token untuk '${tool.name}' berhasil dicabut & diputuskan."
+            } finally {
+                _probingMcpSlug.value = null
+            }
+        }
+    }
+
+    fun addCustomRemoteMcpServer(
+        workspace: WorkspaceEntity?,
+        name: String,
+        transportType: String,
+        endpointUrl: String,
+        bearerToken: String,
+        clientId: String,
+        customHeaders: String,
+        description: String,
+        startOAuthImmediately: Boolean
+    ) {
+        if (name.isBlank() || endpointUrl.isBlank()) return
+        viewModelScope.launch {
+            val baseSlug = name.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-').ifBlank { "custom" }
+            val slug = if (baseSlug.endsWith("-mcp")) baseSlug else "$baseSlug-mcp"
+            if (bearerToken.isNotBlank()) {
+                secretManager.saveSecret(secretManager.mcpAccessTokenKey(slug), bearerToken.trim())
+            }
+            if (clientId.isNotBlank()) {
+                secretManager.saveSecret(secretManager.mcpClientIdKey(slug), clientId.trim())
+            }
             val entity = ExternalToolEntity(
-                id = existing?.id ?: "mcp_${template.slug.replace(Regex("[^a-z0-9]+"), "_")}",
-                name = template.name,
-                slug = template.slug,
+                id = "mcp_${UUID.randomUUID().toString().take(8)}",
+                name = name.trim(),
+                slug = slug,
                 category = "MCP Server",
-                binaryCommand = template.command,
-                defaultArgs = template.args,
-                installCommand = template.installCommand,
+                binaryCommand = "https",
+                defaultArgs = endpointUrl.trim(),
+                installCommand = "",
                 skillUrl = null,
-                description = template.description + envDesc,
-                installedInTermux = existing?.installedInTermux ?: false,
-                detectedPath = existing?.detectedPath,
-                installedByAgent = if (apiToken.isNotBlank() && template.envKeyName != null) {
-                    "${template.envKeyName}=${apiToken.take(4)}***"
-                } else existing?.installedByAgent,
+                description = description.ifBlank {
+                    when (transportType) {
+                        "LOCAL_ENDPOINT" -> "Local MCP Endpoint (${endpointUrl.trim()})"
+                        "MCP_TUNNEL" -> "Custom MCP Tunnel (${endpointUrl.trim()})"
+                        "REMOTE_OAUTH" -> "Custom OAuth 2.1 MCP (${endpointUrl.trim()})"
+                        else -> "Custom HTTPS MCP Endpoint (${endpointUrl.trim()})"
+                    }
+                },
+                installedInTermux = true,
+                detectedPath = endpointUrl.trim(),
+                installedByAgent = customHeaders.takeIf { it.contains("=") },
                 sharedWithAllAgents = true,
-                enabled = true
+                enabled = true,
+                transportType = transportType,
+                endpointUrl = endpointUrl.trim(),
+                oauthStatus = if (bearerToken.isNotBlank() || transportType == "MCP_TUNNEL" || transportType == "LOCAL_ENDPOINT") "CONNECTED" else "NONE",
+                oauthAccountLabel = when {
+                    bearerToken.isNotBlank() -> "Token Active"
+                    transportType == "LOCAL_ENDPOINT" -> "Local Endpoint"
+                    transportType == "MCP_TUNNEL" -> "Tunnel Ready"
+                    else -> null
+                },
+                discoveredToolsCsv = ""
             )
             repository.upsertExternalTool(entity)
             val targetWorkspace = workspace ?: workspaces.value.firstOrNull()
             if (targetWorkspace != null) {
-                writeWorkspaceMcpJson(targetWorkspace, template.slug, template.envKeyName, apiToken)
+                writeWorkspaceMcpJson(targetWorkspace)
                 refreshWorkspaceFiles(targetWorkspace.rootPath)
-                _toastBanner.value = "MCP '${template.name}' aktif & ditulis ke ${targetWorkspace.name}/mcp.json!"
+            }
+            if (startOAuthImmediately) {
+                startMcpOAuthLogin(
+                    workspace = targetWorkspace,
+                    template = null,
+                    existingTool = entity,
+                    customEndpointUrl = endpointUrl.trim(),
+                    clientIdInput = clientId.trim(),
+                    clientSecretInput = "",
+                    bearerTokenInput = ""
+                )
             } else {
-                _toastBanner.value = "MCP '${template.name}' diaktifkan untuk semua agent."
+                probeRemoteMcpTools(targetWorkspace, entity)
             }
         }
     }
@@ -971,6 +1364,28 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val baseSlug = name.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-').ifBlank { "custom" }
             val slug = if (baseSlug.endsWith("-mcp")) baseSlug else "$baseSlug-mcp"
+            val isUrl = binary.equals("https", ignoreCase = true) ||
+                args.trim().startsWith("https://") ||
+                args.trim().startsWith("http://")
+            if (isUrl) {
+                addCustomRemoteMcpServer(
+                    workspace = workspace,
+                    name = name,
+                    transportType = "REMOTE_HTTP",
+                    endpointUrl = args.trim(),
+                    bearerToken = envVar.substringAfter("=", envVar).trim(),
+                    clientId = "",
+                    customHeaders = "",
+                    description = description,
+                    startOAuthImmediately = false
+                )
+                return@launch
+            }
+            val envKey = envVar.substringBefore("=").trim().takeIf { envVar.contains("=") }
+            val envVal = envVar.substringAfter("=").trim().takeIf { envVar.contains("=") }.orEmpty()
+            if (!envKey.isNullOrBlank() && envVal.isNotBlank()) {
+                secretManager.saveSecret(secretManager.mcpAccessTokenKey(slug), envVal)
+            }
             val entity = ExternalToolEntity(
                 id = "mcp_${UUID.randomUUID().toString().take(8)}",
                 name = name.trim(),
@@ -980,18 +1395,19 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
                 defaultArgs = args.trim(),
                 installCommand = "",
                 skillUrl = null,
-                description = description.ifBlank { "Custom MCP Server ($binary $args)" },
+                description = description.ifBlank { "Custom CLI MCP Server ($binary $args)" },
                 installedInTermux = false,
-                installedByAgent = envVar.takeIf { it.contains("=") },
+                installedByAgent = if (!envKey.isNullOrBlank()) "$envKey=***" else null,
                 sharedWithAllAgents = true,
-                enabled = true
+                enabled = true,
+                transportType = "STDIO",
+                endpointUrl = "",
+                oauthStatus = "NONE"
             )
             repository.upsertExternalTool(entity)
             val targetWorkspace = workspace ?: workspaces.value.firstOrNull()
             if (targetWorkspace != null) {
-                val envKey = envVar.substringBefore("=").trim().takeIf { envVar.contains("=") }
-                val envVal = envVar.substringAfter("=").trim().takeIf { envVar.contains("=") }.orEmpty()
-                writeWorkspaceMcpJson(targetWorkspace, slug, envKey, envVal)
+                writeWorkspaceMcpJson(targetWorkspace)
                 refreshWorkspaceFiles(targetWorkspace.rootPath)
                 _toastBanner.value = "Custom MCP '$name' ditulis ke ${targetWorkspace.name}/mcp.json!"
             } else {
@@ -1000,32 +1416,47 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun writeWorkspaceMcpJson(
-        workspace: WorkspaceEntity,
-        updatedSlug: String,
-        envKey: String?,
-        envValue: String
-    ) {
+    private fun parseCustomHeaderPair(raw: String?): Map<String, String> {
+        if (raw.isNullOrBlank() || !raw.contains("=") || raw.startsWith("TOKEN=") || raw.startsWith("OAUTH=")) {
+            return emptyMap()
+        }
+        val k = raw.substringBefore("=").trim()
+        val v = raw.substringAfter("=").trim()
+        return if (k.isNotBlank() && v.isNotBlank()) mapOf(k to v) else emptyMap()
+    }
+
+    private suspend fun writeWorkspaceMcpJson(workspace: WorkspaceEntity) {
         val allMcp = repository.getAllExternalTools().filter {
             it.enabled && (it.category.contains("MCP", ignoreCase = true) || it.slug.endsWith("-mcp"))
         }
         val serversBlock = allMcp.joinToString(",\n") { tool ->
-            val rawArgs = tool.defaultArgs
-                .replace(".", workspace.rootPath)
-                .split(Regex("\\s+"))
-                .filter { it.isNotBlank() }
-            val argsJson = rawArgs.joinToString(", ") { "\"${it.replace("\"", "\\\"")}\"" }
-            val envLine = if (tool.slug == updatedSlug && !envKey.isNullOrBlank() && envValue.isNotBlank()) {
-                ",\n      \"env\": { \"$envKey\": \"${envValue.replace("\"", "\\\"")}\" }"
-            } else if (!tool.installedByAgent.isNullOrBlank() && tool.installedByAgent.contains("=")) {
-                val k = tool.installedByAgent.substringBefore("=")
-                val v = tool.installedByAgent.substringAfter("=")
-                ",\n      \"env\": { \"$k\": \"${v.replace("\"", "\\\"")}\" }"
-            } else ""
-            """    "${tool.slug}": {
-      "command": "${tool.binaryCommand}",
-      "args": [$argsJson]$envLine
+            val isRemote = tool.transportType != "STDIO" || !tool.endpointUrl.isNullOrBlank()
+            if (isRemote) {
+                val url = tool.endpointUrl.orEmpty().ifBlank { tool.defaultArgs }.replace("\"", "\\\"")
+                val transportLabel = when (tool.transportType) {
+                    "MCP_TUNNEL" -> "streamable-http"
+                    "REMOTE_OAUTH" -> "streamable-http"
+                    else -> "streamable-http"
+                }
+                val hasToken = secretManager.hasSecret(secretManager.mcpAccessTokenKey(tool.slug))
+                val authLine = if (hasToken) {
+                    ",\n      \"headers\": { \"Authorization\": \"Bearer \${NEXA_KEYSTORE_${tool.slug.uppercase().replace("-", "_")}}\" }"
+                } else ""
+                """    "${tool.slug}": {
+      "transport": "$transportLabel",
+      "url": "$url"$authLine
     }"""
+            } else {
+                val rawArgs = tool.defaultArgs.orEmpty()
+                    .replace(".", workspace.rootPath)
+                    .split(Regex("\\s+"))
+                    .filter { it.isNotBlank() }
+                val argsJson = rawArgs.joinToString(", ") { "\"${it.replace("\"", "\\\"")}\"" }
+                """    "${tool.slug}": {
+      "command": "${tool.binaryCommand}",
+      "args": [$argsJson]
+    }"""
+            }
         }
         val jsonContent = "{\n  \"mcpServers\": {\n$serversBlock\n  }\n}\n"
         workspaceFileManager.writeFile(workspace.rootPath, "mcp.json", jsonContent)
@@ -1317,6 +1748,77 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun updateAgentAcpScript(agent: AgentEntity, customScript: String) {
+        viewModelScope.launch {
+            val cleaned = customScript.trim()
+            repository.updateAgentAcpScript(agent.id, cleaned)
+            _toastBanner.value = if (cleaned.isBlank()) {
+                "Script ACP '${agent.name}' direset ke default runtime."
+            } else {
+                "Script protocol ACP untuk '${agent.name}' berhasil disimpan."
+            }
+        }
+    }
+
+    fun updateRuntimeAcpScript(runtimeId: String, customScript: String) {
+        viewModelScope.launch {
+            val cleaned = customScript.trim()
+            repository.updateRuntimeAcpScript(runtimeId, cleaned)
+            _toastBanner.value = if (cleaned.isBlank()) {
+                "Script ACP runtime '$runtimeId' direset ke default."
+            } else {
+                "Script protocol ACP runtime '$runtimeId' disimpan."
+            }
+        }
+    }
+
+    fun testAgentAcpScript(
+        agent: AgentEntity,
+        draftScript: String,
+        workspaceDir: String = workspacesRoot.canonicalPath,
+        onResult: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val port = settings.value.bridgePort
+            val effectiveScript = draftScript.trim().ifBlank {
+                com.example.execution.acp.AcpProtocolScriptTemplates.defaultScriptForRuntime(agent.runtimeId)
+            }
+            val runner = com.example.execution.acp.AcpProtocolScriptTemplates.buildExecutableRunnerScript(effectiveScript)
+            val modelArg = agent.modelLabel.trim().takeIf {
+                it.isNotBlank() && !it.contains(" ") && !it.contains("(") && !it.equals("default", ignoreCase = true)
+            }.orEmpty()
+            val res = termuxBridgeClient.executeCommand(
+                port = port,
+                args = listOf("sh", "-c", runner, "nexa-acp-test", "Balas singkat: ACP_SCRIPT_OK", workspaceDir, "auto", modelArg, agent.name),
+                workingDir = workspaceDir,
+                timeoutSec = 45,
+                agentId = agent.id,
+                agentName = agent.name
+            )
+            val ansi = Regex("\u001B\\[[;?0-9]*[a-zA-Z]")
+            val cleanOut = res.stdout.replace(ansi, "").trim()
+            val cleanErr = res.stderr.replace(ansi, "").trim()
+            val report = buildString {
+                append("ExitCode=${res.exitCode} (${res.durationMs}ms)\n")
+                if (cleanOut.isNotBlank()) {
+                    append("STDOUT:\n${cleanOut.take(700)}\n")
+                }
+                if (cleanErr.isNotBlank()) {
+                    append("STDERR:\n${cleanErr.take(500)}")
+                }
+                if (cleanOut.isBlank() && cleanErr.isBlank()) {
+                    append("(Tidak ada output stdout/stderr)")
+                }
+            }.trim()
+            onResult(report)
+            _toastBanner.value = if (res.success && cleanOut.isNotBlank()) {
+                "Tes Script ACP '${agent.name}' berhasil (exit 0)."
+            } else {
+                "Tes Script ACP selesai (exit ${res.exitCode}). Lihat log hasil tes."
+            }
+        }
+    }
+
     fun hasEndpointApiKey(endpointId: String): Boolean =
         secretManager.hasSecret(secretManager.endpointSecretKey(endpointId))
 
@@ -1592,6 +2094,46 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * 1-Click Setup & Activate Loopback:
+     * - Copies the Gboard-safe 1-Paste installer to clipboard via [onCopyToClipboard]
+     * - If Termux is installed and RUN_COMMAND permission is granted, executes full setup & start automatically in the background
+     * - If RUN_COMMAND isn't available yet, launches Termux with the 1-Paste installer ready on clipboard
+     * - Automatically probes bridge health at 1.5s, 3.5s, and 6s so status turns green Connected automatically
+     */
+    fun oneClickSetupAndActivateLoopback(onCopyToClipboard: (String) -> Unit = {}) {
+        val onePaste = getBridgeOnePasteInstaller()
+        onCopyToClipboard(onePaste)
+        val env = termuxDetector.inspect()
+        _termuxStatus.value = env
+
+        if (env.isTermuxInstalled && env.hasRunCommandPermission) {
+            val res = termuxDetector.setupAndStartBridgeViaRunCommand(onePaste)
+            if (res.isSuccess) {
+                _toastBanner.value = "1-Click Loopback dijalankan otomatis di Termux! Memeriksa koneksi..."
+            } else {
+                termuxDetector.launchTermuxApp()
+                _toastBanner.value = "Script 1-Paste disalin & Termux dibuka — cukup Paste + Enter."
+            }
+        } else if (env.isTermuxInstalled) {
+            termuxDetector.launchTermuxApp()
+            _toastBanner.value = "Script Loopback disalin & Termux dibuka — tempel (Paste) lalu tekan Enter."
+        } else {
+            _toastBanner.value = "Script Loopback disalin ke clipboard (${onePaste.length} chars). Pasang/buka Termux untuk menjalankan."
+        }
+
+        viewModelScope.launch {
+            for (delayMs in listOf(1500L, 2200L, 3000L)) {
+                kotlinx.coroutines.delay(delayMs)
+                refreshTermuxAndBridge()
+                if (_bridgeHealth.value.connected) {
+                    _toastBanner.value = "Loopback Bridge aktif & terhubung di 127.0.0.1:${settings.value.bridgePort}!"
+                    break
+                }
+            }
+        }
+    }
+
     // Elevated Termux Wireless ADB & Shizuku actions
     fun connectWirelessAdb(host: String, port: Int) {
         viewModelScope.launch {
@@ -1803,6 +2345,10 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleExternalToolEnabled(id: String, enabled: Boolean) = viewModelScope.launch {
         repository.setExternalToolEnabled(id, enabled)
+        workspaces.value.firstOrNull()?.let { ws ->
+            writeWorkspaceMcpJson(ws)
+            refreshWorkspaceFiles(ws.rootPath)
+        }
     }
 
     fun toggleExternalToolShared(id: String, shared: Boolean) = viewModelScope.launch {
@@ -1810,8 +2356,23 @@ class NexaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteExternalTool(tool: ExternalToolEntity) = viewModelScope.launch {
+        val accessToken = secretManager.getSecret(secretManager.mcpAccessTokenKey(tool.slug))
+        val revocationUrl = secretManager.getSecret(secretManager.mcpRevocationEndpointKey(tool.slug))
+        val clientId = secretManager.getSecret(secretManager.mcpClientIdKey(tool.slug))
+        if (!accessToken.isNullOrBlank()) {
+            remoteMcpClient.revokeTokenBestEffort(
+                revocationEndpoint = revocationUrl,
+                token = accessToken,
+                clientId = clientId
+            )
+        }
+        secretManager.deleteMcpSecrets(tool.slug)
         repository.deleteExternalTool(tool.id)
-        _toastBanner.value = "Removed tool '${tool.name}'."
+        workspaces.value.firstOrNull()?.let { ws ->
+            writeWorkspaceMcpJson(ws)
+            refreshWorkspaceFiles(ws.rootPath)
+        }
+        _toastBanner.value = "MCP / Tool '${tool.name}' dihapus & token OAuth dibersihkan."
     }
 
     fun probeExternalTool(tool: ExternalToolEntity) = viewModelScope.launch {

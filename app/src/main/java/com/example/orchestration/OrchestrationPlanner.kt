@@ -115,10 +115,23 @@ object OrchestrationPromptBuilder {
             }
         }
         if (externalTools.isNotEmpty()) {
-            appendLine("\n## Enabled External CLI & MCP Tools")
-            externalTools.take(10).forEach { tool ->
-                val status = if (tool.installedInTermux) "ready" else "unprobed"
-                appendLine("- ${tool.slug} (${tool.category}, $status): `${tool.binaryCommand} ${tool.defaultArgs}`.trim()")
+            appendLine("\n## Enabled External CLI & Remote OAuth/HTTPS/Tunnel MCP Tools")
+            externalTools.take(12).forEach { tool ->
+                val epUrl = tool.endpointUrl?.takeIf { it.isNotBlank() }
+                if (epUrl != null) {
+                    val authLabel = when (tool.oauthStatus) {
+                        "CONNECTED" -> "OAuth/Token Connected"
+                        "PENDING" -> "OAuth Pending"
+                        else -> "Remote Endpoint"
+                    }
+                    val toolsNote = if (tool.discoveredToolsCsv.isNotBlank()) {
+                        " | tools=[${tool.discoveredToolsCsv}]"
+                    } else ""
+                    appendLine("- mcpSlug=\"${tool.slug}\" (${tool.transportType} · $authLabel · $epUrl)$toolsNote")
+                } else {
+                    val status = if (tool.installedInTermux) "ready" else "unprobed"
+                    appendLine("- ${tool.slug} (${tool.category}, $status): `${tool.binaryCommand} ${tool.defaultArgs}`.trim()")
+                }
             }
         }
     }.trim()
@@ -149,20 +162,20 @@ object OrchestrationPromptBuilder {
             appendLine()
         }
         appendLine("## How to Respond & Orchestrate")
-        appendLine("Decide whether to answer directly OR orchestrate your squad:")
-        appendLine("1. CASUAL / SIMPLE QUESTION: If the user is just chatting, greeting, or asking something you can answer accurately yourself without running workspace tools or worker specialists, answer normally in plain text (NO JSON block).")
-        appendLine("2. MULTI-AGENT OR TOOL EXECUTION: If the user asks to inspect files, edit code, audit/review, run tests/commands, use external tools, or build a multi-step deliverable, briefly explain your plan in prose AND emit ONE fenced JSON block tagged `nexa-plan`:")
+        appendLine("Decide whether to answer directly OR execute tools / orchestrate your squad:")
+        appendLine("1. CASUAL / SIMPLE QUESTION: If the user is just chatting, greeting, or asking something you can answer accurately yourself without running workspace/terminal/device/MCP tools or worker specialists, answer normally in plain text (NO JSON block).")
+        appendLine("2. TOOL EXECUTION OR MULTI-AGENT ORCHESTRATION: If the user asks to run terminal commands (`pwd`, `whoami`, `ls`, `git`, etc.), check Termux bridge/device capabilities, inspect/edit files, audit/review, run tests, or call MCP tools, DO NOT just describe the commands or ask the user to approve a prompt without emitting a tool block! You MUST emit a `nexa-plan` JSON block (or JSON tool call blocks) in THIS response so Nexa immediately executes them and feeds the real output back to you:")
         appendLine("```nexa-plan")
         appendLine("{")
         appendLine("  \"summary\": \"Short summary of the orchestration plan\",")
         appendLine("  \"delegations\": [")
         appendLine("    {")
         appendLine("      \"id\": \"step_1\",")
-        appendLine("      \"agentId\": \"<exact agentId from Squad Roster>\",")
+        appendLine("      \"agentId\": \"${coordinator.id}\",")
         appendLine("      \"title\": \"Short actionable step title\",")
         appendLine("      \"instruction\": \"Detailed prompt or task description for this agent\",")
-        appendLine("      \"toolId\": \"runtime.invoke_ai_agent\",")
-        appendLine("      \"arguments\": {},")
+        appendLine("      \"toolId\": \"terminal.execute\",")
+        appendLine("      \"arguments\": {\"args\": \"pwd\"},")
         appendLine("      \"dependsOn\": [],")
         appendLine("      \"priority\": \"HIGH\"")
         appendLine("    }")
@@ -171,13 +184,15 @@ object OrchestrationPromptBuilder {
         appendLine("}")
         appendLine("```")
         appendLine("Rules for `nexa-plan`:")
-        appendLine("- Only use `agentId` values from the Squad Roster above.")
-        appendLine("- Only use `toolId` values from Available Nexa Tools above (default to `runtime.invoke_ai_agent` when the worker agent should reason/respond via its AI runtime).")
+        appendLine("- Only use `agentId` values from the Squad Roster above (use `${coordinator.id}` when running a tool yourself).")
+        appendLine("- Only use `toolId` values from Available Nexa Tools above (default to `runtime.invoke_ai_agent` when a worker agent should reason/respond via its AI runtime).")
         appendLine("- When using `workspace.read_file`, include `\"arguments\": {\"path\": \"relative/path\"}`.")
         appendLine("- When using `workspace.edit_file`, include `\"arguments\": {\"path\": \"relative/path\", \"content\": \"...\"}`.")
-        appendLine("- When using `terminal.execute`, include `\"arguments\": {\"args\": \"git status\"}`.")
+        appendLine("- When using `terminal.execute`, include `\"arguments\": {\"args\": \"pwd\"}`.")
+        appendLine("- When using `device.get_runtime_capabilities`, include `\"arguments\": {}`.")
+        appendLine("- When using a Remote OAuth/HTTPS/Tunnel MCP server (e.g., Canva, GitHub, Notion, Figma, Linear, or Custom MCP), use `\"toolId\": \"mcp.list_tools\"` with `\"arguments\": {\"mcpSlug\": \"canva-mcp\"}` or `\"toolId\": \"mcp.call_tool\"` with `\"arguments\": {\"mcpSlug\": \"canva-mcp\", \"toolName\": \"<tool_name>\", \"argumentsJson\": \"{...}\"}`.")
         appendLine("- Use `dependsOn` (e.g. `[\"step_1\"]`) so Reviewer/Tester agents run AFTER Developer agents finish and receive their output.")
-        appendLine("- Never fabricate command output or file contents before tools actually run.")
+        appendLine("- CRITICAL: NEVER say 'Mohon approve prompt izin' or 'Tunggu sebentar' without emitting an executable tool block, and NEVER fabricate command output before tools actually run.")
     }.trim()
 
     fun buildWorkerSystemPrompt(
@@ -203,7 +218,7 @@ object OrchestrationPromptBuilder {
     ): String = buildString {
         appendLine("You are ${coordinator.name}, the Lead Coordinator for project '$workspaceName'.")
         appendLine("Synthesize the verified outputs from your squad into a clear, honest final report for the user.")
-        appendLine("IMPORTANT: Only report actions/tests as succeeded if their status is COMPLETED. Clearly highlight any failed, blocked, or pending-approval steps.")
+        appendLine("IMPORTANT: Include the real stdout, stderr, exit codes, and tool outputs from the executed tasks. Only report actions/tests as succeeded if their status is COMPLETED. Clearly highlight any failed, blocked, or pending-approval steps.")
         if (sharedKnowledge.isNotBlank()) {
             appendLine()
             appendLine(sharedKnowledge)
@@ -216,8 +231,12 @@ object NexaPlanParser {
     private val mapAdapter = moshi.adapter<Map<String, Any?>>(
         Types.newParameterizedType(Map::class.java, String::class.java, Any::class.java)
     )
+    private val listAdapter = moshi.adapter<List<Any?>>(
+        Types.newParameterizedType(List::class.java, Any::class.java)
+    )
 
-    private val fencedPlanRegex = Regex("```(?:nexa-plan|json)\\s*([\\s\\S]*?)```", RegexOption.IGNORE_CASE)
+    private val fencedPlanRegex = Regex("```(?:nexa-plan|json|tool|tool_call)\\s*([\\s\\S]*?)```", RegexOption.IGNORE_CASE)
+    private val fencedBashRegex = Regex("```(?:bash|sh|shell|zsh)\\s*([\\s\\S]*?)```", RegexOption.IGNORE_CASE)
 
     fun parseCoordinatorResponse(
         rawResponse: String,
@@ -226,24 +245,37 @@ object NexaPlanParser {
     ): ParsedOrchestrationPlan? {
         if (rawResponse.isBlank()) return null
 
+        // 1. Check for standard `nexa-plan` or `{"delegations": [...]}` block first
         val match = fencedPlanRegex.findAll(rawResponse)
             .firstOrNull { m -> m.groupValues[1].contains("\"delegations\"") }
-        val jsonCandidate: String
-        val prose: String
 
-        if (match != null) {
-            jsonCandidate = match.groupValues[1].trim()
-            prose = rawResponse.removeRange(match.range).trim()
-        } else {
-            val trimmed = rawResponse.trim()
-            if (trimmed.startsWith("{") && trimmed.contains("\"delegations\"")) {
-                jsonCandidate = trimmed
-                prose = ""
-            } else {
-                return null
-            }
+        if (match != null || (rawResponse.trim().startsWith("{") && rawResponse.contains("\"delegations\""))) {
+            val jsonCandidate = if (match != null) match.groupValues[1].trim() else rawResponse.trim()
+            val prose = if (match != null) rawResponse.removeRange(match.range).trim() else ""
+            val parsedFromDelegations = parseDelegationsRoot(jsonCandidate, prose, squadAgents, fallbackCoordinator)
+            if (parsedFromDelegations != null) return parsedFromDelegations
         }
 
+        // 2. Fallback: Check for inline JSON tool call blocks emitted by LLMs (e.g. mercury-3, OpenCode, Claude, GPT)
+        // such as:
+        // ```json
+        // {"type":"tool","tool":"terminal.execute","arguments":{"args":"pwd"}}
+        // ```
+        val inlinePlan = parseInlineToolCalls(rawResponse, squadAgents, fallbackCoordinator)
+        if (inlinePlan != null) return inlinePlan
+
+        // 3. Fallback: If the LLM explicitly states it is executing terminal commands right now
+        // (e.g. mentions `terminal.execute`, `mohon approve`, `saya jalankan`, `saya eksekusi`, `saya coba cek shell`)
+        // and emitted a ```bash / ```sh block of shell commands, convert those commands into real `terminal.execute` steps!
+        return parseExplicitBashExecutionBlock(rawResponse, fallbackCoordinator)
+    }
+
+    private fun parseDelegationsRoot(
+        jsonCandidate: String,
+        prose: String,
+        squadAgents: List<AgentEntity>,
+        fallbackCoordinator: AgentEntity
+    ): ParsedOrchestrationPlan? {
         val root = runCatching { mapAdapter.fromJson(jsonCandidate) }.getOrNull() ?: return null
         val rawDelegations = root["delegations"] as? List<*> ?: return null
         if (rawDelegations.isEmpty()) return null
@@ -253,49 +285,7 @@ object NexaPlanParser {
 
         val parsedSteps = rawDelegations.mapIndexedNotNull { idx, item ->
             val map = item as? Map<*, *> ?: return@mapIndexedNotNull null
-            val refId = map["id"]?.toString()?.trim()?.takeIf { it.isNotBlank() } ?: "step_${idx + 1}"
-            val rawAgent = map["agentId"]?.toString()?.trim().orEmpty()
-            val resolvedAgent = agentsById[rawAgent]
-                ?: agentsByName[rawAgent.lowercase()]
-                ?: squadAgents.firstOrNull { it.role.equals(rawAgent, ignoreCase = true) }
-                ?: fallbackCoordinator
-
-            val rawToolId = map["toolId"]?.toString()?.trim().orEmpty().ifBlank { "runtime.invoke_ai_agent" }
-            val validatedToolId = if (DeviceToolRegistry.find(rawToolId) != null) rawToolId else "runtime.invoke_ai_agent"
-
-            val rawArgs = (map["arguments"] as? Map<*, *>)?.entries
-                ?.mapNotNull { (k, v) ->
-                    val key = k?.toString()?.trim()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-                    val valStr = when (v) {
-                        is List<*> -> v.joinToString("\u001F") { it?.toString().orEmpty() }
-                        null -> ""
-                        else -> v.toString()
-                    }
-                    key to valStr
-                }?.toMap().orEmpty()
-
-            val title = map["title"]?.toString()?.trim()?.takeIf { it.isNotBlank() }
-                ?: "${resolvedAgent.name}: Step ${idx + 1}"
-            val instruction = map["instruction"]?.toString()?.trim()?.takeIf { it.isNotBlank() }
-                ?: title
-
-            val rawDeps = (map["dependsOn"] as? List<*>)?.mapNotNull {
-                it?.toString()?.trim()?.takeIf { s -> s.isNotBlank() }
-            }.orEmpty()
-
-            val priStr = map["priority"]?.toString()?.trim()?.uppercase()
-            val priority = runCatching { TaskPriority.valueOf(priStr ?: "HIGH") }.getOrDefault(TaskPriority.HIGH)
-
-            ParsedDelegationStep(
-                refId = refId,
-                agentId = resolvedAgent.id,
-                title = title,
-                instruction = instruction,
-                toolId = validatedToolId,
-                arguments = rawArgs,
-                dependsOnRefs = rawDeps,
-                priority = priority
-            )
+            parseSingleStepMap(map, idx, agentsById, agentsByName, squadAgents, fallbackCoordinator)
         }
 
         if (parsedSteps.isEmpty()) return null
@@ -309,6 +299,272 @@ object NexaPlanParser {
             visibleProse = prose.ifBlank { summary },
             delegations = parsedSteps,
             finalSynthesis = finalSynthesis
+        )
+    }
+
+    /**
+     * Parses one or more inline tool call JSON blocks or bare JSON tool call lines:
+     * - `{"type":"tool","tool":"terminal.execute","arguments":{"args":"pwd"}}`
+     * - `{"tool":"device.get_runtime_capabilities","arguments":{}}`
+     * - `{"toolId":"workspace.read_file","arguments":{"path":"README.md"}}`
+     */
+    fun parseInlineToolCalls(
+        rawResponse: String,
+        squadAgents: List<AgentEntity>,
+        fallbackCoordinator: AgentEntity
+    ): ParsedOrchestrationPlan? {
+        val agentsById = squadAgents.associateBy { it.id }
+        val agentsByName = squadAgents.associateBy { it.name.lowercase() }
+        val collectedMaps = mutableListOf<Map<*, *>>()
+        val matchedRanges = mutableListOf<IntRange>()
+
+        for (m in fencedPlanRegex.findAll(rawResponse)) {
+            val blockBody = m.groupValues[1].trim()
+            val extracted = extractToolMapsFromJsonSnippet(blockBody)
+            if (extracted.isNotEmpty()) {
+                collectedMaps.addAll(extracted)
+                matchedRanges.add(m.range)
+            }
+        }
+
+        if (collectedMaps.isEmpty()) {
+            // Also check bare JSON lines starting with `{` and containing `"tool"` or `"toolId"`
+            rawResponse.lineSequence().forEach { line ->
+                val trimmed = line.trim()
+                if (trimmed.startsWith("{") && trimmed.endsWith("}") &&
+                    (trimmed.contains("\"tool\"") || trimmed.contains("\"toolId\""))
+                ) {
+                    val extracted = extractToolMapsFromJsonSnippet(trimmed)
+                    if (extracted.isNotEmpty()) {
+                        collectedMaps.addAll(extracted)
+                    }
+                }
+            }
+        }
+
+        if (collectedMaps.isEmpty()) return null
+
+        val parsedSteps = collectedMaps.mapIndexedNotNull { idx, map ->
+            val rawTool = (map["toolId"] ?: map["tool"] ?: map["name"] ?: map["action"])?.toString()?.trim().orEmpty()
+            val resolvedTool = resolveKnownToolId(rawTool) ?: return@mapIndexedNotNull null
+            val normalizedMap = LinkedHashMap<String, Any?>()
+            map.forEach { (k, v) -> if (k != null) normalizedMap[k.toString()] = v }
+            normalizedMap["toolId"] = resolvedTool
+            if (normalizedMap["arguments"] == null) {
+                val altArgs = map["args"] ?: map["params"] ?: map["parameters"] ?: map["input"]
+                when (altArgs) {
+                    is Map<*, *> -> normalizedMap["arguments"] = altArgs
+                    is String -> if (resolvedTool == "terminal.execute") {
+                        normalizedMap["arguments"] = mapOf("args" to altArgs)
+                    }
+                }
+            }
+            if (normalizedMap["title"] == null) {
+                val argPreview = ((normalizedMap["arguments"] as? Map<*, *>)?.values?.firstOrNull()?.toString() ?: "")
+                    .replace("\u001F", " ").trim().take(48)
+                normalizedMap["title"] = if (argPreview.isNotBlank()) {
+                    "Run $resolvedTool [$argPreview]"
+                } else {
+                    "Run $resolvedTool"
+                }
+            }
+            parseSingleStepMap(normalizedMap, idx, agentsById, agentsByName, squadAgents, fallbackCoordinator)
+        }
+
+        if (parsedSteps.isEmpty()) return null
+
+        var cleanedProse = rawResponse
+        for (range in matchedRanges.sortedByDescending { it.first }) {
+            cleanedProse = cleanedProse.removeRange(range)
+        }
+        cleanedProse = cleanedProse.lineSequence()
+            .filterNot { line ->
+                val t = line.trim()
+                t.startsWith("{") && t.endsWith("}") && (t.contains("\"tool\"") || t.contains("\"toolId\""))
+            }
+            .joinToString("\n")
+            .trim()
+
+        val summary = cleanedProse.lineSequence().firstOrNull { it.isNotBlank() }?.take(160)
+            ?: "Executing ${parsedSteps.size} tool call(s)"
+
+        return ParsedOrchestrationPlan(
+            summary = summary,
+            visibleProse = cleanedProse.ifBlank { summary },
+            delegations = parsedSteps,
+            finalSynthesis = true
+        )
+    }
+
+    private fun parseExplicitBashExecutionBlock(
+        rawResponse: String,
+        fallbackCoordinator: AgentEntity
+    ): ParsedOrchestrationPlan? {
+        val lower = rawResponse.lowercase()
+        val claimsImmediateExecution = lower.contains("terminal.execute") ||
+            lower.contains("mohon approve") ||
+            lower.contains("saya jalankan") ||
+            lower.contains("saya eksekusi") ||
+            lower.contains("saya coba cek shell") ||
+            lower.contains("jalankan perintah verifikasi")
+        if (!claimsImmediateExecution) return null
+
+        val bashMatch = fencedBashRegex.find(rawResponse) ?: return null
+        val commands = bashMatch.groupValues[1]
+            .lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotBlank() && !it.startsWith("#") }
+            .map { it.removePrefix("$ ").trim() }
+            .filter { it.isNotBlank() }
+            .take(6)
+            .toList()
+        if (commands.isEmpty()) return null
+
+        val steps = commands.mapIndexed { idx, cmd ->
+            ParsedDelegationStep(
+                refId = "step_${idx + 1}",
+                agentId = fallbackCoordinator.id,
+                title = "Run Terminal Command [$cmd]",
+                instruction = "Execute terminal command `$cmd` via Termux bridge",
+                toolId = "terminal.execute",
+                arguments = mapOf("args" to cmd),
+                dependsOnRefs = emptyList(),
+                priority = TaskPriority.HIGH
+            )
+        }
+        val prose = rawResponse.removeRange(bashMatch.range).trim()
+        val summary = "Executing ${steps.size} terminal command(s): ${commands.joinToString(", ")}"
+        return ParsedOrchestrationPlan(
+            summary = summary,
+            visibleProse = prose.ifBlank { summary },
+            delegations = steps,
+            finalSynthesis = true
+        )
+    }
+
+    private fun extractToolMapsFromJsonSnippet(snippet: String): List<Map<*, *>> {
+        val results = mutableListOf<Map<*, *>>()
+        val trimmed = snippet.trim()
+        if (trimmed.startsWith("[")) {
+            val list = runCatching { listAdapter.fromJson(trimmed) }.getOrNull().orEmpty()
+            list.forEach { item ->
+                val m = item as? Map<*, *>
+                if (m != null && hasToolField(m)) results.add(m)
+            }
+            return results
+        }
+        val single = runCatching { mapAdapter.fromJson(trimmed) }.getOrNull()
+        if (single != null) {
+            if (hasToolField(single)) {
+                results.add(single)
+                return results
+            }
+            val nestedTools = (single["tools"] ?: single["tool_calls"] ?: single["calls"]) as? List<*>
+            nestedTools?.forEach { item ->
+                val m = item as? Map<*, *>
+                if (m != null && hasToolField(m)) results.add(m)
+            }
+            return results
+        }
+        // Multiple JSON objects separated by newlines inside a single fenced block
+        trimmed.lineSequence().forEach { line ->
+            val l = line.trim().removeSuffix(",")
+            if (l.startsWith("{") && l.endsWith("}")) {
+                val m = runCatching { mapAdapter.fromJson(l) }.getOrNull()
+                if (m != null && hasToolField(m)) results.add(m)
+            }
+        }
+        return results
+    }
+
+    private fun hasToolField(map: Map<*, *>): Boolean {
+        val rawTool = (map["toolId"] ?: map["tool"] ?: map["name"] ?: map["action"])?.toString()?.trim().orEmpty()
+        return resolveKnownToolId(rawTool) != null
+    }
+
+    private fun resolveKnownToolId(rawTool: String): String? {
+        if (rawTool.isBlank()) return null
+        if (DeviceToolRegistry.find(rawTool) != null) return rawTool
+        val normalized = rawTool.lowercase().trim()
+        return when (normalized) {
+            "terminal", "bash", "shell", "exec", "terminal_execute", "run_command" -> "terminal.execute"
+            "get_runtime_capabilities", "runtime_capabilities", "bridge_status" -> "device.get_runtime_capabilities"
+            "list_files", "ls" -> "workspace.list_files"
+            "read_file", "cat" -> "workspace.read_file"
+            "edit_file", "write_file" -> "workspace.edit_file"
+            "git_status" -> "git.get_status"
+            "adb_devices" -> "adb.devices"
+            "mcp_list_tools" -> "mcp.list_tools"
+            "mcp_call_tool" -> "mcp.call_tool"
+            else -> null
+        }
+    }
+
+    private fun parseSingleStepMap(
+        map: Map<*, *>,
+        idx: Int,
+        agentsById: Map<String, AgentEntity>,
+        agentsByName: Map<String, AgentEntity>,
+        squadAgents: List<AgentEntity>,
+        fallbackCoordinator: AgentEntity
+    ): ParsedDelegationStep? {
+        val refId = map["id"]?.toString()?.trim()?.takeIf { it.isNotBlank() } ?: "step_${idx + 1}"
+        val rawAgent = map["agentId"]?.toString()?.trim().orEmpty()
+        val resolvedAgent = agentsById[rawAgent]
+            ?: agentsByName[rawAgent.lowercase()]
+            ?: squadAgents.firstOrNull { it.role.equals(rawAgent, ignoreCase = true) }
+            ?: fallbackCoordinator
+
+        val rawToolId = (map["toolId"] ?: map["tool"])?.toString()?.trim().orEmpty().ifBlank { "runtime.invoke_ai_agent" }
+        val validatedToolId = resolveKnownToolId(rawToolId) ?: "runtime.invoke_ai_agent"
+
+        val rawArgsObj = map["arguments"] ?: map["args"] ?: map["params"] ?: map["parameters"]
+        val rawArgs: Map<String, String> = when (rawArgsObj) {
+            is Map<*, *> -> rawArgsObj.entries.mapNotNull { (k, v) ->
+                val key = k?.toString()?.trim()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                val valStr = when (v) {
+                    is List<*> -> v.joinToString("\u001F") { it?.toString().orEmpty() }
+                    null -> ""
+                    else -> v.toString()
+                }
+                key to valStr
+            }.toMap()
+            is String -> if (validatedToolId == "terminal.execute" && rawArgsObj.isNotBlank()) {
+                mapOf("args" to rawArgsObj)
+            } else {
+                emptyMap()
+            }
+            else -> emptyMap()
+        }
+
+        val normalizedArgs = if (validatedToolId == "terminal.execute" && !rawArgs.containsKey("args")) {
+            val altCmd = rawArgs["command"] ?: rawArgs["cmd"] ?: map["command"]?.toString() ?: map["cmd"]?.toString()
+            if (!altCmd.isNullOrBlank()) rawArgs + ("args" to altCmd) else rawArgs
+        } else {
+            rawArgs
+        }
+
+        val title = map["title"]?.toString()?.trim()?.takeIf { it.isNotBlank() }
+            ?: "${resolvedAgent.name}: Step ${idx + 1} ($validatedToolId)"
+        val instruction = map["instruction"]?.toString()?.trim()?.takeIf { it.isNotBlank() }
+            ?: title
+
+        val rawDeps = (map["dependsOn"] as? List<*>)?.mapNotNull {
+            it?.toString()?.trim()?.takeIf { s -> s.isNotBlank() }
+        }.orEmpty()
+
+        val priStr = map["priority"]?.toString()?.trim()?.uppercase()
+        val priority = runCatching { TaskPriority.valueOf(priStr ?: "HIGH") }.getOrDefault(TaskPriority.HIGH)
+
+        return ParsedDelegationStep(
+            refId = refId,
+            agentId = resolvedAgent.id,
+            title = title,
+            instruction = instruction,
+            toolId = validatedToolId,
+            arguments = normalizedArgs,
+            dependsOnRefs = rawDeps,
+            priority = priority
         )
     }
 

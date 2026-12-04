@@ -509,4 +509,303 @@ class CustomApiAndOrchestrationTest {
 
         scope.cancel()
     }
+
+    @Test
+    fun `remote mcp client supports OAuth 2_1 PKCE discovery, dynamic registration, code exchange, and JSON-RPC tools`() = runBlocking {
+        val mockOkHttp = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val url = req.url.toString()
+                val buf = Buffer()
+                req.body?.writeTo(buf)
+                val bodyStr = buf.readUtf8()
+
+                val (code, contentType, body) = when {
+                    url.contains("/.well-known/oauth-protected-resource") -> Triple(
+                        200,
+                        "application/json",
+                        """{"authorization_servers":["https://auth.canva.example.com"]}"""
+                    )
+                    url.contains("/.well-known/oauth-authorization-server") -> Triple(
+                        200,
+                        "application/json",
+                        """{
+                            "authorization_endpoint":"https://auth.canva.example.com/oauth/authorize",
+                            "token_endpoint":"https://auth.canva.example.com/oauth/token",
+                            "registration_endpoint":"https://auth.canva.example.com/oauth/register",
+                            "revocation_endpoint":"https://auth.canva.example.com/oauth/revoke"
+                        }""".trimIndent()
+                    )
+                    url.endsWith("/oauth/register") -> Triple(
+                        201,
+                        "application/json",
+                        """{"client_id":"dyn_canva_client_123","client_secret":"dyn_secret_456"}"""
+                    )
+                    url.endsWith("/oauth/token") -> Triple(
+                        200,
+                        "application/json",
+                        """{"access_token":"canva_oauth_token_abc","refresh_token":"canva_refresh_xyz","token_type":"Bearer","expires_in":3600}"""
+                    )
+                    url.endsWith("/oauth/revoke") -> Triple(200, "application/json", "{}")
+                    url == "https://mcp.canva.com/mcp" && bodyStr.contains("\"method\":\"initialize\"") -> Triple(
+                        200,
+                        "application/json",
+                        """{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"canva-mcp"}}}"""
+                    )
+                    url == "https://mcp.canva.com/mcp" && bodyStr.contains("\"method\":\"tools/list\"") -> Triple(
+                        200,
+                        "text/event-stream",
+                        """event: message
+data: {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"create_design","description":"Create a new Canva design","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"design_type":{"type":"string"}}}},{"name":"search_designs","description":"Search Canva designs","inputSchema":{"type":"object"}}]}}
+"""
+                    )
+                    url == "https://mcp.canva.com/mcp" && bodyStr.contains("\"method\":\"tools/call\"") -> Triple(
+                        200,
+                        "application/json",
+                        """{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"Created Canva presentation: Pitch Deck 2026 (https://canva.com/design/D123)"}],"isError":false}}"""
+                    )
+                    else -> Triple(404, "application/json", """{"error":"not_found"}""")
+                }
+
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(code)
+                    .message("OK")
+                    .body(body.toResponseBody(contentType.toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val mcpClient = com.example.execution.mcp.RemoteMcpClient(mockOkHttp)
+
+        // 1. Verify PKCE S256 deterministic challenge
+        val verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+        assertEquals("E9Melhoa2OwvFrKbTJguCHaoeK1t8URWbuGJSstw-cM", mcpClient.computeS256CodeChallenge(verifier))
+
+        // 2. Prepare OAuth session with RFC 9728 + RFC 8414 + RFC 7591 Dynamic Client Registration
+        val sessionRes = mcpClient.prepareOAuthSession(
+            slug = "canva-mcp",
+            serverName = "Canva Design MCP",
+            endpointUrl = "https://mcp.canva.com/mcp",
+            fallbackScopes = listOf("design:content:read", "design:content:write")
+        )
+        assertTrue(sessionRes.isSuccess)
+        val session = sessionRes.getOrThrow()
+        assertEquals("dyn_canva_client_123", session.clientId)
+        assertTrue(session.authorizationUrl.contains("code_challenge_method=S256"))
+        assertTrue(session.authorizationUrl.contains("redirect_uri=nexa%3A%2F%2Foauth%2Fcallback"))
+
+        // 3. Exchange authorization code from callback deep link
+        val callbackUri = android.net.Uri.parse("nexa://oauth/callback?code=auth_code_999&state=${session.state}")
+        val tokenRes = mcpClient.exchangeAuthorizationCode(session, callbackUri)
+        assertTrue(tokenRes.isSuccess)
+        assertEquals("canva_oauth_token_abc", tokenRes.getOrThrow().accessToken)
+
+        // 4. Initialize & list tools (parses SSE data: lines)
+        val probe = mcpClient.initializeAndListTools(
+            endpointUrl = "https://mcp.canva.com/mcp",
+            bearerToken = tokenRes.getOrThrow().accessToken
+        )
+        assertTrue(probe.connected)
+        assertEquals(listOf("create_design", "search_designs"), probe.tools.map { it.name })
+
+        // 5. Call remote MCP tool
+        val callRes = mcpClient.callTool(
+            endpointUrl = "https://mcp.canva.com/mcp",
+            toolName = "create_design",
+            argumentsJson = """{"title":"Pitch Deck 2026","design_type":"presentation"}""",
+            accessToken = tokenRes.getOrThrow().accessToken
+        )
+        assertTrue(callRes.success)
+        assertTrue(callRes.outputText.contains("Pitch Deck 2026"))
+
+        // 6. Revoke & delete MCP secrets in KeystoreSecretManager
+        secretManager.saveSecret(secretManager.mcpAccessTokenKey("canva-mcp"), "canva_oauth_token_abc")
+        secretManager.saveSecret(secretManager.mcpRefreshTokenKey("canva-mcp"), "canva_refresh_xyz")
+        assertTrue(secretManager.hasSecret(secretManager.mcpAccessTokenKey("canva-mcp")))
+        secretManager.deleteMcpSecrets("canva-mcp")
+        assertFalse(secretManager.hasSecret(secretManager.mcpAccessTokenKey("canva-mcp")))
+        assertFalse(secretManager.hasSecret(secretManager.mcpRefreshTokenKey("canva-mcp")))
+    }
+
+    @Test
+    fun `first launch onboardingCompleted defaults to false so setup wizard opens automatically`() {
+        val defaultSettings = com.example.core.preferences.NexaSettings()
+        assertFalse(defaultSettings.onboardingCompleted)
+    }
+
+    @Test
+    fun `nexa plan parser parses inline JSON tool call blocks and bash blocks emitted by custom models`() = runBlocking {
+        repository.ensureDefaultsSeeded()
+        val agents = repository.getAgentsByTeam("team_android_dev")
+        val targetAgent = agents.first { it.id == "agent_dev_1" }
+
+        // Exact inline JSON tool format from user screenshot (mercury-3)
+        val rawMercuryOutput = """
+            Saya akan langsung cek status Termux bridge dan jalankan perintah verifikasi.
+            Saya panggil beberapa tool secara berurutan:
+
+            1. **Cek status Termux bridge & kemampuan runtime**:
+            ```json
+            {"type":"tool","tool":"device.get_runtime_capabilities","arguments":{}}
+            ```
+
+            2. **Cek direktori aktif (pwd)**:
+            ```json
+            {"type":"tool","tool":"terminal.execute","arguments":{"args":"pwd"}}
+            ```
+
+            3. **Cek identitas user (whoami)**:
+            ```json
+            {"type":"tool","tool":"terminal.execute","arguments":{"args":"whoami"}}
+            ```
+
+            4. **List isi folder Download**:
+            ```json
+            {"type":"tool","tool":"terminal.execute","arguments":{"args":"ls -la ${'$'}HOME/Download"}}
+            ```
+        """.trimIndent()
+
+        val parsed = NexaPlanParser.parseCoordinatorResponse(rawMercuryOutput, agents, targetAgent)
+        assertNotNull(parsed)
+        assertEquals(4, parsed!!.delegations.size)
+        assertEquals("device.get_runtime_capabilities", parsed.delegations[0].toolId)
+        assertEquals("terminal.execute", parsed.delegations[1].toolId)
+        assertEquals("pwd", parsed.delegations[1].arguments["args"])
+        assertEquals("terminal.execute", parsed.delegations[2].toolId)
+        assertEquals("whoami", parsed.delegations[2].arguments["args"])
+        assertEquals("ls -la \$HOME/Download", parsed.delegations[3].arguments["args"])
+        assertTrue(parsed.delegations.all { it.agentId == targetAgent.id })
+
+        // Bash block fallback when model claims immediate execution
+        val rawBashOutput = """
+            Sekarang saya coba cek shell dasar supaya kita tahu lokasinya:
+            ```bash
+            pwd
+            whoami
+            ls -la ~/Download
+            ```
+            Mohon approve prompt izin yang muncul supaya perintah ini benar-benar jalan.
+        """.trimIndent()
+        val parsedBash = NexaPlanParser.parseCoordinatorResponse(rawBashOutput, agents, targetAgent)
+        assertNotNull(parsedBash)
+        assertEquals(3, parsedBash!!.delegations.size)
+        assertEquals("terminal.execute", parsedBash.delegations[0].toolId)
+        assertEquals("pwd", parsedBash.delegations[0].arguments["args"])
+        assertEquals("whoami", parsedBash.delegations[1].arguments["args"])
+        assertEquals("ls -la ~/Download", parsedBash.delegations[2].arguments["args"])
+    }
+
+    @Test
+    fun `direct non-coordinator agent chip in chat executes tools and synthesizes real results`() = runBlocking {
+        repository.ensureDefaultsSeeded()
+        val ep = CustomEndpointEntity(
+            id = "ep_mercury",
+            name = "mercury",
+            providerFormat = ApiProviderFormat.OPENAI_COMPATIBLE.name,
+            baseUrl = "https://api.openai.com/v1",
+            defaultModel = "mercury-3",
+            isDefault = true,
+            enabled = true
+        )
+        repository.upsertCustomEndpoint(ep)
+        secretManager.saveSecret(secretManager.endpointSecretKey(ep.id), "sk-mercury")
+
+        // User selected non-Coordinator agent (agent_dev_1) configured with mercury-3 API
+        val dev = repository.getAgentById("agent_dev_1")!!
+        val customAgent = dev.copy(
+            name = "test",
+            runtimeId = "rt_custom_api",
+            customEndpointId = ep.id,
+            modelLabel = "mercury-3"
+        )
+        repository.upsertAgent(customAgent)
+
+        val mockApiClient = buildMockClient { _, _, body ->
+            val replyText = when {
+                body.contains("Synthesize the verified outputs") ->
+                    "Verifikasi selesai: Termux bridge dicek dan direktori workspace siap."
+                else -> """
+                    Saya cek kemampuan runtime dan list file workspace sekarang:
+                    ```json
+                    {"type":"tool","tool":"device.get_runtime_capabilities","arguments":{}}
+                    ```
+                    ```json
+                    {"type":"tool","tool":"workspace.list_files","arguments":{"path":""}}
+                    ```
+                """.trimIndent()
+            }
+            val escaped = replyText
+                .replace("\\", "\\\\")
+                .replace("\"", "\\\"")
+                .replace("\n", "\\n")
+            200 to """{"model":"mercury-3","choices":[{"message":{"content":"$escaped"}}]}"""
+        }
+
+        val bridgeClient = TermuxBridgeClient(secretManager)
+        val broker = DeviceToolBroker(
+            context = context,
+            repository = repository,
+            permissionPolicy = DevicePermissionPolicy(),
+            workspaceFileManager = WorkspaceFileManager(context),
+            intentController = AndroidIntentController(context),
+            termuxDetector = TermuxEnvironmentDetector(context),
+            termuxBridgeClient = bridgeClient,
+            skillRepositoryManager = SkillRepositoryManager(repository, File(tempWorkspaces, "shared_skills")),
+            elevatedBridgeManager = ElevatedBridgeManager(context, bridgeClient),
+            secretManager = secretManager,
+            customApiClient = mockApiClient
+        )
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val engine = OrchestrationEngine(repository, broker, scope)
+        val ws = repository.createWorkspace("Test Direct Agent", "", "team_android_dev")
+
+        val job = engine.dispatchUserGoal(
+            workspace = ws,
+            teamId = "team_android_dev",
+            goalText = "Cek status runtime dan file di project ini",
+            activeAccessMode = DeviceAccessMode.USER_APPROVED_AUTOMATION,
+            maxConcurrency = 2,
+            bridgePort = 47899,
+            sessionId = "sess_direct_agent",
+            targetAgentId = customAgent.id
+        )
+        job.join()
+
+        val messages = repository.observeMessagesForSession(ws.id, "sess_direct_agent").first()
+        assertTrue(messages.any { it.messageType == MessageType.COORDINATOR_PLAN.name })
+        assertTrue(messages.any { it.messageType == MessageType.TOOL_RESULT.name })
+        val finalReport = messages.lastOrNull { it.messageType == MessageType.FINAL_REPORT.name }
+        assertNotNull(finalReport)
+        assertTrue(finalReport!!.content.contains("Verifikasi selesai"))
+
+        scope.cancel()
+    }
+
+    @Test
+    fun `acp protocol script templates persist on agent and substitute placeholders safely`() = runBlocking {
+        repository.ensureDefaultsSeeded()
+        val customScript = """
+            cd "{{WORKDIR}}" 2>/dev/null || true
+            echo "Agent={{AGENT_NAME}} Model={{MODEL}} Prompt={{PROMPT}}"
+        """.trimIndent()
+
+        repository.updateAgentAcpScript("agent_coord_1", customScript)
+        val updated = repository.getAgentById("agent_coord_1")
+        assertNotNull(updated)
+        assertEquals(customScript, updated!!.customAcpScript)
+
+        val runner = com.example.execution.acp.AcpProtocolScriptTemplates.buildExecutableRunnerScript(customScript)
+        assertTrue(runner.contains("export NEXA_PROMPT=\"\$1\""))
+        assertTrue(runner.contains("export NEXA_WORKDIR=\"\$2\""))
+        assertTrue(runner.contains("export NEXA_MODE=\"\$3\""))
+        assertTrue(runner.contains("export NEXA_MODEL=\"\$4\""))
+        assertTrue(runner.contains("export NEXA_AGENT_NAME=\"\$5\""))
+        assertTrue(runner.contains("\$NEXA_PROMPT"))
+        assertTrue(runner.contains("\$NEXA_WORKDIR"))
+    }
 }
+
+

@@ -349,6 +349,32 @@ object DeviceToolRegistry {
             optionalArguments = listOf("packageManager", "packageName", "binaryCommand", "skillUrl"),
             reversible = false,
             dataMayLeaveDevice = true
+        ),
+        // Remote OAuth / HTTPS / Tunnel MCP Tools (Canva, GitHub, Notion, Figma, Linear, Custom Tunnel/HTTPS)
+        ToolDefinition(
+            toolId = "mcp.list_tools",
+            displayName = "List Remote MCP Tools",
+            category = "MCP OAuth",
+            description = "Inspect available tools exposed by a connected OAuth, HTTPS, or Tunnel MCP server (e.g., canva-mcp, github-mcp, or custom HTTPS/tunnel MCP).",
+            riskTier = RiskTier.TIER_0_READ_ONLY,
+            permissionClass = CommandPermissionClass.NETWORK_CAPABLE,
+            minimumAccessMode = DeviceAccessMode.WORKSPACE_ONLY,
+            requiredArguments = listOf("mcpSlug"),
+            reversible = true,
+            dataMayLeaveDevice = false
+        ),
+        ToolDefinition(
+            toolId = "mcp.call_tool",
+            displayName = "Call Remote MCP Tool",
+            category = "MCP OAuth",
+            description = "Invoke a specific tool on a connected OAuth, HTTPS, or Tunnel MCP server (e.g. Canva design, GitHub PR/issue, Notion page, or custom MCP endpoint).",
+            riskTier = RiskTier.TIER_2_STATE_CHANGE,
+            permissionClass = CommandPermissionClass.NETWORK_CAPABLE,
+            minimumAccessMode = DeviceAccessMode.WORKSPACE_ONLY,
+            requiredArguments = listOf("mcpSlug", "toolName"),
+            optionalArguments = listOf("argumentsJson"),
+            reversible = false,
+            dataMayLeaveDevice = true
         )
     )
 
@@ -357,6 +383,13 @@ object DeviceToolRegistry {
     fun find(toolId: String): ToolDefinition? = byId[toolId]
 
     fun validateArguments(definition: ToolDefinition, arguments: Map<String, String>): String? {
+        if (definition.toolId == "terminal.execute") {
+            val cmdVal = arguments["args"] ?: arguments["command"] ?: arguments["cmd"]
+            if (cmdVal.isNullOrBlank()) {
+                return "Missing required argument 'args' (or 'command') for tool 'terminal.execute'."
+            }
+            return null
+        }
         for (req in definition.requiredArguments) {
             if (arguments[req].isNullOrBlank()) {
                 return "Missing required argument '$req' for tool '${definition.toolId}'."

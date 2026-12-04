@@ -427,8 +427,14 @@ class TermuxBridgeClient(
             .post(payload.toRequestBody(jsonMediaType))
             .build()
 
+        val callTimeoutSec = timeoutSec.coerceIn(1, 180)
+        val execClient = client.newBuilder()
+            .readTimeout((callTimeoutSec + 10).toLong(), TimeUnit.SECONDS)
+            .callTimeout((callTimeoutSec + 15).toLong(), TimeUnit.SECONDS)
+            .build()
+
         try {
-            client.newCall(request).execute().use { response ->
+            execClient.newCall(request).execute().use { response ->
                 val bodyStr = response.body?.string().orEmpty()
                 val parsed = runCatching { mapAdapter.fromJson(bodyStr) }.getOrNull().orEmpty()
                 if (!response.isSuccessful) {
